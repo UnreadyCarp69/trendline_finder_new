@@ -1,0 +1,3 @@
+# only needed for the original gate.io crypto trendline finder (main.py)
+gate-api>=4.23.3
+sortedcontainers>=2.4.0
