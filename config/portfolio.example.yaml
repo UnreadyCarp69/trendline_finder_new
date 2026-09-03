@@ -1,0 +1,61 @@
+# Portfolio of stock bots: one bot = one symbol + one strategy + one timeframe.
+# Copy to config/portfolio.yaml and edit. Every strategy param not listed keeps its default
+# (see `python -m stockbot strategies`).
+name: demo-basket
+initial_capital: 10000          # for portfolio backtests / the local dry-run broker
+benchmark: SPY                  # market regime filter: longs only while SPY > its 200-day SMA
+regime_filter: true
+data_source: auto               # auto = Alpaca when keys exist, else Yahoo Finance
+daily_run_at: "16:05"           # ET; daily bots evaluate the closed bar, orders queue for next open
+lookback_bars: 400              # bars pulled per bot for signal calculation
+state_file: state/live_state.json
+
+risk:
+  risk_per_trade_pct: 1.0       # lose at most 1% of equity if the stop is hit
+  max_position_pct: 25          # one position never exceeds 25% of equity (no leverage)
+  max_open_positions: 5
+  max_daily_loss_pct: 3         # stop opening trades for the day after a 3% loss
+  allow_shorts: false           # stocks: long-only unless you enable margin shorting
+  fractional_shares: false      # bracket orders need whole shares
+  max_leverage: 1.0
+  sizing_model: fixed_risk      # fixed_risk | kelly | vol_target
+  dd_throttle_pct: 10           # halve risk while in a >10% drawdown
+  dd_throttle_factor: 0.5
+  pdt_guard: true               # no new entries when <$25k equity and 3 day trades already used
+
+execution:
+  fill: next_open               # signals act at the next bar's open (matches how the live bot trades)
+  slippage_bps: 5
+  commission_per_share: 0.0     # Alpaca is commission-free; set e.g. 0.005 for IBKR
+  commission_pct: 0.0
+  stop_first: true              # if stop and target are both hit in one bar, assume the stop
+  tp_tiers: []                  # e.g. [[1.0, 0.5]] = take 50% off at 1R (backtest only)
+  breakeven_r: 0                # move stop to entry after this many R (0 = off)
+  trail_mult: 0                 # ATR trailing stop multiple (0 = off)
+  max_bars: 0                   # time stop in bars (0 = off)
+  cooldown_bars: 0              # wait N bars after a loss
+
+bots:
+  - symbol: AAPL
+    strategy: mean_reversion
+    interval: 1d
+    params: {ema_len: 200, rsi_oversold: 30, use_engulfing: false, trend_side: above, sl_mult: 2.5, tp_mult: 5}
+  - symbol: MSFT
+    strategy: trend_following
+    interval: 1d
+    params: {fast_len: 20, slow_len: 50, adx_min: 20, entry_mode: pullback, sl_mult: 2, tp_mult: 0}
+    execution: {trail_mult: 3}
+  - symbol: NVDA
+    strategy: breakout
+    interval: 1d
+    params: {channel_len: 20, exit_len: 10, vol_mult: 1.2}
+    execution: {trail_mult: 3}
+  - symbol: AMZN
+    strategy: trendline_breakout
+    interval: 1d
+    params: {extrema_window: 5, touch_requirement: 3, sl_mult: 2, tp_mult: 4}
+  - symbol: JPM
+    strategy: bollinger_reversion
+    interval: 1d
+    params: {bb_len: 20, bb_std: 2.0, rsi_oversold: 30, trend_len: 200, sl_mult: 2}
+    enabled: true

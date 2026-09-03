@@ -1,17 +1,15 @@
-certifi==2021.10.8
-cycler==0.11.0
-fonttools==4.33.0
-gate-api==4.23.3
-kiwisolver==1.4.2
-matplotlib==3.5.1
-mplfinance==0.12.8b9
-numpy==1.22.3
-packaging==21.3
-pandas==1.4.2
-Pillow==9.1.0
-pyparsing==3.0.8
-python-dateutil==2.8.2
-pytz==2022.1
-six==1.16.0
-sortedcontainers==2.4.0
-urllib3==1.26.9
+# core
+numpy>=1.26
+pandas>=2.2
+requests>=2.31
+pyyaml>=6.0
+python-dotenv>=1.0
+# data
+yfinance>=0.2.50
+# charts
+matplotlib>=3.8
+mplfinance>=0.12.10b0
+# TradingView webhook receiver
+flask>=3.0
+# tests
+pytest>=8.0
