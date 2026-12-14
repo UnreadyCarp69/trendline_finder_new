@@ -4,7 +4,7 @@
 //  Multi-setup, confluence-scored, non-repainting signal and risk engine for stocks and ETFs.
 //
 //   • 5 entry setups   trend pullback · liquidity sweep · level breakout · VWAP reclaim · trendline break
-//   • 9-factor score   every signal is graded A+ / A / B / C (trend, HTF x2, volume, VWAP, market, momentum)
+//   • 10-factor score  every signal is graded A+ / A / B / C, weighted by what testing showed matters most
 //   • Stock context    time-of-day relative volume, market trend + relative strength, session rules, earnings
 //   • Risk engine      ATR / structure / hybrid stops, 3 targets, scale-outs, breakeven + trailing, sizing
 //   • Honest stats     every signal is tracked to its outcome and summarised on the dashboard
@@ -39,7 +39,7 @@ int    tlLen      = input.int(5, "Trendline pivot length / min touches", minval 
 int    tlMinTouch = input.int(2, "", minval = 2, maxval = 6, group = G_SETUP, inline = "tl")
 
 string G_VOL = "③  VOLUME"
-bool   useVol     = input.bool(true, "Hard filter: signal bar needs high relative volume", group = G_VOL)
+bool   useVol     = input.bool(false, "Hard filter: signal bar needs high relative volume", group = G_VOL, tooltip = "Off by default: on 5-minute large-cap charts this filter did not improve results in testing. Volume still feeds the score. Use the edge report to check it on your own symbol.")
 string rvolMode   = input.string("Time-of-day (auto)", "Relative volume method", options = ["Time-of-day (auto)", "Simple average"], group = G_VOL, tooltip = "Time-of-day compares each bar with the same bar on previous sessions, which removes the open/close volume bias of intraday stock charts. It falls back to the simple average on daily+ charts or when there is not enough history.\nSimple average compares volume with its moving average.")
 int    volLen     = input.int(20, "Lookback / high-volume multiple", minval = 3, maxval = 60, group = G_VOL, inline = "v")
 float  volMult    = input.float(1.2, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "v", tooltip = "Lookback = sessions (time-of-day) or bars (simple average) used as the volume baseline.\nMultiple = how many times the baseline counts as high volume (1.2 = 20% above normal).")
@@ -54,7 +54,7 @@ int    liqMax     = input.int(4, "Swing levels per side / max age (bars)", minva
 int    liqMaxAge  = input.int(300, "", minval = 20, maxval = 2000, group = G_LVL, inline = "liq")
 
 string G_HTF = "⑤  HIGHER TIMEFRAMES"
-bool   useHtf     = input.bool(true, "Hard filter: trade only with the HTF-1 trend", group = G_HTF)
+bool   useHtf     = input.bool(false, "Hard filter: trade only with the HTF-1 trend", group = G_HTF, tooltip = "Off by default: on 5-minute large-cap charts this filter did not improve results in testing. The higher timeframes still feed the score and the dashboard. Use the edge report to check it on your own symbol.")
 bool   useHtf2    = input.bool(false, "Hard filter: also require the HTF-2 trend", group = G_HTF)
 bool   htfAuto    = input.bool(true, "Auto-select timeframes from the chart", group = G_HTF, tooltip = "Chart → HTF-1 / HTF-2\n1-4m → 15m / 1h\n5-14m → 1h / 4h\n15-59m → 4h / D\n1h-23h → D / W\nD → W / M\nUntick to use the manual timeframes below.")
 string htf1In     = input.timeframe("15", "Manual HTF-1 / HTF-2", group = G_HTF, inline = "htf")
@@ -65,13 +65,13 @@ int    htfSlowLen = input.int(200, "", minval = 3, group = G_HTF, inline = "hema
 string G_MKT = "⑥  MARKET CONTEXT"
 bool   useMktCtx  = input.bool(true, "Score with market trend + relative strength", group = G_MKT)
 string mktSym     = input.symbol("AMEX:SPY", "Benchmark", group = G_MKT, tooltip = "Usually SPY or QQQ. Use the index or sector ETF your stock follows.")
-bool   useMktFlt  = input.bool(false, "Hard filter: trade only with the benchmark trend", group = G_MKT)
+bool   useMktFlt  = input.bool(true, "Hard filter: trade only with the benchmark trend", group = G_MKT, tooltip = "On by default: trades against the benchmark's trend were clearly weaker in testing. The benchmark trend uses the same Fast / Slow EMAs on the chart timeframe.")
 int    rsLen      = input.int(20, "Relative strength lookback (bars)", minval = 2, group = G_MKT)
 
 string G_SESS = "⑦  SESSION & DAILY LIMITS  (intraday charts)"
 bool   rthOnly    = input.bool(true, "Signals in regular trading hours only", group = G_SESS)
 bool   useWin     = input.bool(true, "Entry window", group = G_SESS, inline = "win")
-string winSess    = input.session("0935-1545", "", group = G_SESS, inline = "win", tooltip = "Exchange time. Only bars that OPEN inside this window can signal. The default skips the opening bar and the final minutes. Applied to stocks and ETFs only.")
+string winSess    = input.session("0935-1130", "", group = G_SESS, inline = "win", tooltip = "Exchange time. Only bars that OPEN inside this window can signal. The default covers the morning only: in testing, entries later in the day were clearly weaker. Set 0935-1545 to trade all day. Applied to stocks and ETFs only.")
 bool   useLunch   = input.bool(false, "Skip lunch", group = G_SESS, inline = "lunch")
 string lunchSess  = input.session("1200-1300", "", group = G_SESS, inline = "lunch", tooltip = "Exchange time. Midday volume is thin and breakouts fail more often.")
 string eodMode    = input.string("Auto", "Close open trade at the session close", options = ["Auto", "On", "Off"], group = G_SESS, tooltip = "Auto = on for charts below 1 hour (day trading), off above (swing trading). Stocks and ETFs only.")
@@ -102,7 +102,7 @@ float  riskPct    = input.float(1.0, "Risk per trade %", minval = 0.01, step = 0
 float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, step = 5, group = G_SIZE, tooltip = "Caps the position value. Raise above 100 if you trade on margin.")
 
 string G_QUAL = "⑩  SIGNAL QUALITY"
-string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nC shows every signal that passes the hard filters.")
+string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nMarket direction, time of day and the signal candle carry the most weight because they mattered most in testing.\nC shows every signal that passes the hard filters.")
 int    cooldown   = input.int(3, "Cooldown after a signal (bars)", minval = 0, group = G_QUAL)
 float  maxExtAtr  = input.float(0, "Do not chase: max distance from the Pullback EMA in ATR (0 = off)", minval = 0, step = 0.5, group = G_QUAL, tooltip = "Skips signals when price is already stretched this far from the Pullback EMA.")
 bool   confirmClose = input.bool(true, "Confirm signals on bar close (non-repainting)", group = G_QUAL, tooltip = "On = a signal appears only once its bar has closed and never disappears.\nOff = signals can appear intrabar and vanish again before the close.")
@@ -178,6 +178,7 @@ int   tfSec      = timeframe.in_seconds()
 bool  isEquity   = syminfo.type == "stock" or syminfo.type == "fund" or syminfo.type == "dr"
 bool  newDay     = timeframe.change("1D")
 int   minuteOfDay = hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)
+int   todIdx      = not isIntraday ? -1 : minuteOfDay < 690 ? 0 : minuteOfDay < 840 ? 1 : 2   // 0 morning · 1 midday · 2 afternoon
 
 float emaFast = ta.ema(close, emaFastLen)
 float emaSlow = ta.ema(close, emaSlowLen)
@@ -598,56 +599,65 @@ if not na(tpl)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  CONFLUENCE SCORE  (0-100, re-weighted when a factor is unavailable)
+//  Weights follow the evidence from a year of 5-minute data on large caps: market direction and
+//  time of day separated good trades from bad ones, the classic confirmations barely did.
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
+bool sessScored = isEquity and todIdx >= 0
 f_score(int dir) =>
     float e = 0.0
     float a = 0.0
-    bool tOK = dir == 1 ? trendUp : trendDn
-    // trend structure · 20
-    a += 20
-    e += tOK ? 10 : 0
-    e += (dir == 1 ? fastRising : fastFalling) ? 5 : 0
-    e += tOK and emaSpread >= atr * 0.5 ? 5 : 0
-    // trend strength · 10
-    a += 10
-    e += adx >= adxMin ? 6 : 0
-    e += (dir == 1 ? diP > diM : diM > diP) ? 4 : 0
-    // higher timeframes · 15 + 10
-    if htf1Dir != 0
-        a += 15
-        e += htf1Dir == dir ? 15 : 0
-    if htf2Dir != 0
-        a += 10
-        e += htf2Dir == dir ? 10 : 0
-    // volume · 15  (signal bar 10 + whole day 5)
-    if hasVol and not na(rvol)
-        a += 10
-        e += rvol >= volMult * 2 ? 10 : rvol >= volMult ? 7 : rvol >= 1 ? 3 : 0
-    if not na(dayRvol)
-        a += 5
-        e += dayRvol >= 1.5 ? 5 : dayRvol >= 1 ? 3 : 0
-    // vwap · 10
-    if vwapOK
-        a += 10
-        e += (dir == 1 ? close > vwapV : close < vwapV) ? 10 : 0
-    // market · 10
+    bool up  = dir == 1
+    bool tOK = up ? trendUp : trendDn
+    // market · 25
     if mktDir != 0
-        a += 10
-        e += mktDir == dir ? 7 : 0
-        e += not na(rs) and (dir == 1 ? rs > 0 : rs < 0) ? 3 : 0
-    // momentum · 5
-    a += 5
-    e += (dir == 1 ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) ? 5 : 0
-    // candle · 5
-    a += 5
-    e += (dir == 1 ? strongBull : strongBear) ? 5 : 0
+        a += 25
+        e += mktDir == dir ? 22 : 0
+        e += not na(rs) and (up ? rs > 0 : rs < 0) ? 3 : 0
+    // time of day · 25  (intraday stocks)
+    if sessScored
+        a += 25
+        e += todIdx == 0 ? 25 : todIdx == 2 ? 8 : 0
+    // signal candle · 12
+    a += 12
+    e += (up ? strongBull : strongBear) ? 12 : 0
+    // trend structure · 15
+    a += 15
+    e += tOK ? 10 : 0
+    e += (up ? fastRising : fastFalling) ? 3 : 0
+    e += tOK and emaSpread >= atr * 0.5 ? 2 : 0
+    // higher timeframes · 5 + 3
+    if htf1Dir != 0
+        a += 5
+        e += htf1Dir == dir ? 5 : 0
+    if htf2Dir != 0
+        a += 3
+        e += htf2Dir == dir ? 3 : 0
+    // volume · 5
+    if hasVol and not na(rvol)
+        a += 5
+        e += rvol >= volMult * 2 ? 5 : rvol >= volMult ? 4 : rvol >= 1 ? 2 : 0
+    // vwap · 3
+    if vwapOK
+        a += 3
+        e += (up ? close > vwapV : close < vwapV) ? 3 : 0
+    // trend strength · 4
+    a += 4
+    e += adx >= adxMin ? 2 : 0
+    e += (up ? diP > diM : diM > diP) ? 2 : 0
+    // momentum · 3
+    a += 3
+    e += (up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) ? 3 : 0
     a > 0 ? 100 * e / a : 0.0
 
 f_checklist(int dir) =>
     bool   up = dir == 1
     string s  = ""
+    if mktDir != 0
+        s := s + f_mark(mktDir == dir) + "Market: " + (mktDir == 1 ? "bullish" : "bearish") + (na(rs) ? "" : ", relative strength " + f_pc(rs)) + "\n"
+    if sessScored
+        s := s + f_mark(todIdx == 0) + "Time of day: " + (todIdx == 0 ? "morning" : todIdx == 1 ? "midday" : "afternoon") + "\n"
+    s := s + f_mark(up ? strongBull : strongBear) + "Candle closes " + (up ? "near its high" : "near its low") + "\n"
     s := s + f_mark(up ? trendUp : trendDn) + "Trend: EMA " + str.tostring(emaFastLen) + (trendUp ? " above " : " below ") + "EMA " + str.tostring(emaSlowLen) + ((up ? fastRising : fastFalling) ? ", sloping with the trade" : "") + "\n"
-    s := s + f_mark(adx >= adxMin) + "ADX " + str.tostring(adx, "0") + ((up ? diP > diM : diM > diP) ? " (DI agrees)" : " (DI disagrees)") + "\n"
     if htf1Valid
         s := s + f_mark(htf1Dir == dir) + "HTF " + f_tfName(htf1) + ": " + (htf1Dir == 1 ? "bullish" : htf1Dir == -1 ? "bearish" : "n/a") + "\n"
     if htf2Valid
@@ -656,10 +666,8 @@ f_checklist(int dir) =>
         s := s + f_mark(rvol >= volMult) + "Volume: " + str.tostring(rvol, "0.00") + "x " + (useTod ? "vs same time of day" : "vs average") + (na(dayRvol) ? "" : ", day " + str.tostring(dayRvol, "0.00") + "x") + "\n"
     if vwapOK
         s := s + f_mark(up ? close > vwapV : close < vwapV) + "VWAP: price " + (close > vwapV ? "above" : "below") + "\n"
-    if mktDir != 0
-        s := s + f_mark(mktDir == dir) + "Market: " + (mktDir == 1 ? "bullish" : "bearish") + (na(rs) ? "" : ", relative strength " + f_pc(rs)) + "\n"
-    s := s + f_mark(up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) + "RSI " + str.tostring(rsi, "0") + "\n"
-    s := s + f_mark(up ? strongBull : strongBear) + "Candle closes " + (up ? "near its high" : "near its low")
+    s := s + f_mark(adx >= adxMin) + "ADX " + str.tostring(adx, "0") + ((up ? diP > diM : diM > diP) ? " (DI agrees)" : " (DI disagrees)") + "\n"
+    s := s + f_mark(up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) + "RSI " + str.tostring(rsi, "0")
     s
 
 float baseL = f_score(1)
@@ -692,7 +700,6 @@ f_factors(int dir) =>
     on.set(11, math.abs(close - emaPb) <= (maxExtAtr > 0 ? maxExtAtr : 1.5) * atr)
     [on, have]
 f_setupIdx(bool sw, bool bk, bool tl, bool vw) => sw ? 0 : bk ? 1 : tl ? 2 : vw ? 3 : 4
-int todIdx = not isIntraday ? -1 : minuteOfDay < 690 ? 0 : minuteOfDay < 840 ? 1 : 2
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  SETUPS → SIGNALS
@@ -1157,7 +1164,7 @@ if barstate.islast and showDash
     f_row(r, "RSI", str.tostring(rsi, "0"), rsi > 70 or rsi < 30 ? #ffb74d : dTxt)
     r += 1
     if isIntraday
-        string st = session.ispremarket ? "PRE-MARKET" : session.ispostmarket ? "AFTER-HOURS" : not sessionOK ? "NO-TRADE WINDOW" : "OPEN"
+        string st = session.ispremarket ? "PRE-MARKET" : session.ispostmarket ? "AFTER-HOURS" : not sessionOK ? "OUTSIDE ENTRY WINDOW" : "OPEN"
         f_row(r, "SESSION", st, st == "OPEN" ? bullCol : #ffb74d)
         r += 1
     if not na(earnT) and earnT > timenow
