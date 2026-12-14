@@ -1,0 +1,1169 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  STOCK CONFLUENCE SNIPER (SCS)
+//  Multi-setup, confluence-scored, non-repainting signal and risk engine for stocks and ETFs.
+//
+//   • 5 entry setups   trend pullback · liquidity sweep · level breakout · VWAP reclaim · trendline break
+//   • 9-factor score   every signal is graded A+ / A / B / C (trend, HTF x2, volume, VWAP, market, momentum)
+//   • Stock context    time-of-day relative volume, market trend + relative strength, session rules, earnings
+//   • Risk engine      ATR / structure / hybrid stops, 3 targets, scale-outs, breakeven + trailing, sizing
+//   • Honest stats     every signal is tracked to its outcome and summarised on the dashboard
+//
+//  Educational tool, not financial advice. Signals are probabilities, never guarantees.
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+indicator("Stock Confluence Sniper", shorttitle = "SCS", overlay = true, max_boxes_count = 500, max_labels_count = 500, max_lines_count = 500)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  INPUTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+string G_TREND = "①  TREND ENGINE"
+int    emaFastLen = input.int(50, "Fast / Slow EMA", minval = 2, group = G_TREND, inline = "ema")
+int    emaSlowLen = input.int(200, "", minval = 3, group = G_TREND, inline = "ema", tooltip = "Trend direction = Fast EMA vs Slow EMA.\nLongs need Fast > Slow, shorts need Fast < Slow (the only exception is the optional counter-trend sweep).")
+int    emaPbLen   = input.int(21, "Pullback EMA", minval = 2, group = G_TREND, tooltip = "The Trend Pullback setup fires when price dips through this EMA and then closes back across it in the direction of the trend.")
+int    adxLen     = input.int(14, "ADX length / strong-trend level", minval = 2, group = G_TREND, inline = "adx")
+float  adxMin     = input.float(20, "", minval = 0, step = 1, group = G_TREND, inline = "adx", tooltip = "ADX at or above the second value counts as a strong trend. It feeds the score and the optional hard filter below.")
+bool   useAdx     = input.bool(false, "Hard filter: no signals while ADX is below the threshold", group = G_TREND)
+string tradeDir   = input.string("Both", "Trade direction", options = ["Both", "Long only", "Short only"], group = G_TREND, tooltip = "Cash accounts cannot short: pick Long only.")
+
+string G_SETUP = "②  ENTRY SETUPS"
+bool   enPB       = input.bool(true, "Trend Pullback  (EMA reclaim)", group = G_SETUP, tooltip = "Price pulls back through the Pullback EMA and closes back across it with the trend.")
+bool   enSweep    = input.bool(true, "Liquidity Sweep  (stop-hunt reversal)", group = G_SETUP, tooltip = "Price runs the stops beyond a swing or key level and then closes back inside it.\nLong = a low is swept and reclaimed. Short = a high is swept and rejected.")
+bool   enBrk      = input.bool(true, "Level Breakout  (acceptance beyond a level)", group = G_SETUP, tooltip = "A strong close through a key level: previous-day high/low, pre-market high/low, opening range, or a swing.")
+bool   enVwap     = input.bool(true, "VWAP Reclaim / Reject", group = G_SETUP, tooltip = "Price closes back across VWAP in the direction of the trend.")
+bool   enTL       = input.bool(true, "Trendline Break  (flag breakout)", group = G_SETUP, tooltip = "Price closes through an auto-detected trendline: a falling resistance line in an uptrend (bull flag) or a rising support line in a downtrend (bear flag).")
+bool   ctSweep    = input.bool(false, "Allow counter-trend sweeps", group = G_SETUP, tooltip = "Off = sweeps must agree with the EMA trend. On = sweeps may also fire against it (reversal trades, higher risk).")
+bool   brkSwings  = input.bool(true, "Breakouts include swing highs / lows", group = G_SETUP, tooltip = "Off = only day levels (PDH/PDL, pre-market, opening range) can trigger the Breakout setup.")
+int    swingLen   = input.int(5, "Swing length / reclaim window", minval = 2, maxval = 50, group = G_SETUP, inline = "sw", tooltip = "Swing length: bars on each side that define a swing high / low (a liquidity level).\nReclaim window = how many bars price may spend beyond a level and still count as a sweep when it closes back.")
+int    reclaimBars = input.int(3, "", minval = 0, maxval = 20, group = G_SETUP, inline = "sw")
+int    tlLen      = input.int(5, "Trendline pivot length / min touches", minval = 2, maxval = 30, group = G_SETUP, inline = "tl", tooltip = "Pivot length used to find trendline anchor points, and how many pivots must sit on the line (2 = any two pivots, 3+ = confirmed lines only).")
+int    tlMinTouch = input.int(2, "", minval = 2, maxval = 6, group = G_SETUP, inline = "tl")
+
+string G_VOL = "③  VOLUME"
+bool   useVol     = input.bool(true, "Hard filter: signal bar needs high relative volume", group = G_VOL)
+string rvolMode   = input.string("Time-of-day (auto)", "Relative volume method", options = ["Time-of-day (auto)", "Simple average"], group = G_VOL, tooltip = "Time-of-day compares each bar with the same bar on previous sessions, which removes the open/close volume bias of intraday stock charts. It falls back to the simple average on daily+ charts or when there is not enough history.\nSimple average compares volume with its moving average.")
+int    volLen     = input.int(20, "Lookback / high-volume multiple", minval = 3, maxval = 60, group = G_VOL, inline = "v")
+float  volMult    = input.float(1.2, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "v", tooltip = "Lookback = sessions (time-of-day) or bars (simple average) used as the volume baseline.\nMultiple = how many times the baseline counts as high volume (1.2 = 20% above normal).")
+
+string G_LVL = "④  VWAP & KEY LEVELS"
+string vwapAnchor = input.string("Auto", "VWAP anchor", options = ["Auto", "Session", "Week", "Month", "Quarter", "Year"], group = G_LVL, tooltip = "Auto = Session on intraday charts, Quarter on daily charts, Year on weekly charts.")
+bool   useVwapFlt = input.bool(false, "Hard filter: longs above VWAP, shorts below", group = G_LVL)
+int    orMin      = input.int(15, "Opening range (minutes)", minval = 1, maxval = 240, group = G_LVL)
+int    liqMax     = input.int(4, "Swing levels per side / max age (bars)", minval = 1, maxval = 12, group = G_LVL, inline = "liq")
+int    liqMaxAge  = input.int(300, "", minval = 20, maxval = 2000, group = G_LVL, inline = "liq")
+
+string G_HTF = "⑤  HIGHER TIMEFRAMES"
+bool   useHtf     = input.bool(true, "Hard filter: trade only with the HTF-1 trend", group = G_HTF)
+bool   useHtf2    = input.bool(false, "Hard filter: also require the HTF-2 trend", group = G_HTF)
+bool   htfAuto    = input.bool(true, "Auto-select timeframes from the chart", group = G_HTF, tooltip = "Chart → HTF-1 / HTF-2\n1-4m → 15m / 1h\n5-14m → 1h / 4h\n15-59m → 4h / D\n1h-23h → D / W\nD → W / M\nUntick to use the manual timeframes below.")
+string htf1In     = input.timeframe("15", "Manual HTF-1 / HTF-2", group = G_HTF, inline = "htf")
+string htf2In     = input.timeframe("60", "", group = G_HTF, inline = "htf")
+int    htfFastLen = input.int(50, "HTF fast / slow EMA", minval = 2, group = G_HTF, inline = "hema")
+int    htfSlowLen = input.int(200, "", minval = 3, group = G_HTF, inline = "hema", tooltip = "HTF values are read from the last COMPLETED higher-timeframe bar, so they never repaint.")
+
+string G_MKT = "⑥  MARKET CONTEXT"
+bool   useMktCtx  = input.bool(true, "Score with market trend + relative strength", group = G_MKT)
+string mktSym     = input.symbol("AMEX:SPY", "Benchmark", group = G_MKT, tooltip = "Usually SPY or QQQ. Use the index or sector ETF your stock follows.")
+bool   useMktFlt  = input.bool(false, "Hard filter: trade only with the benchmark trend", group = G_MKT)
+int    rsLen      = input.int(20, "Relative strength lookback (bars)", minval = 2, group = G_MKT)
+
+string G_SESS = "⑦  SESSION & DAILY LIMITS  (intraday charts)"
+bool   rthOnly    = input.bool(true, "Signals in regular trading hours only", group = G_SESS)
+bool   useWin     = input.bool(true, "Entry window", group = G_SESS, inline = "win")
+string winSess    = input.session("0935-1545", "", group = G_SESS, inline = "win", tooltip = "Exchange time. Only bars that OPEN inside this window can signal. The default skips the opening bar and the final minutes. Applied to stocks and ETFs only.")
+bool   useLunch   = input.bool(false, "Skip lunch", group = G_SESS, inline = "lunch")
+string lunchSess  = input.session("1200-1300", "", group = G_SESS, inline = "lunch", tooltip = "Exchange time. Midday volume is thin and breakouts fail more often.")
+string eodMode    = input.string("Auto", "Close open trade at the session close", options = ["Auto", "On", "Off"], group = G_SESS, tooltip = "Auto = on for charts below 1 hour (day trading), off above (swing trading). Stocks and ETFs only.")
+int    maxTradesDay = input.int(0, "Max trades per day (0 = no limit)", minval = 0, group = G_SESS)
+float  maxDayLossR  = input.float(0, "Daily loss limit in R (0 = off)", minval = 0, step = 0.5, group = G_SESS, tooltip = "After this much realised loss in one day, no new signals until the next session.")
+
+string G_RISK = "⑧  RISK & TARGETS"
+string stopMode   = input.string("ATR", "Stop-loss method", options = ["ATR", "Structure", "Hybrid"], group = G_RISK, tooltip = "ATR = entry ∓ ATR × multiplier.\nStructure = beyond the recent swing (lowest low / highest high of the lookback) plus a buffer.\nHybrid = structure stop, but never tighter / wider than the min / max ATR distance.")
+int    atrLen     = input.int(14, "ATR length / stop multiple", minval = 1, group = G_RISK, inline = "atr")
+float  atrMult    = input.float(1.5, "", minval = 0.1, step = 0.1, group = G_RISK, inline = "atr")
+int    structLen  = input.int(10, "Structure lookback / buffer (ATR)", minval = 2, group = G_RISK, inline = "st")
+float  structBuf  = input.float(0.2, "", minval = 0, step = 0.05, group = G_RISK, inline = "st")
+float  hybMin     = input.float(0.8, "Hybrid stop: min / max (ATR)", minval = 0.1, step = 0.1, group = G_RISK, inline = "hy")
+float  hybMax     = input.float(2.5, "", minval = 0.2, step = 0.1, group = G_RISK, inline = "hy")
+float  tp1Rin     = input.float(1.0, "TP1 / TP2 / TP3 (R)", minval = 0.1, step = 0.25, group = G_RISK, inline = "tp")
+float  tp2Rin     = input.float(2.0, "", minval = 0.2, step = 0.25, group = G_RISK, inline = "tp")
+float  tp3Rin     = input.float(3.0, "", minval = 0.3, step = 0.25, group = G_RISK, inline = "tp", tooltip = "Targets as multiples of the initial risk (R). 1R = the distance from entry to stop.")
+float  tp1Pct     = input.float(50, "Scale out at TP1 / TP2 (%)", minval = 0, maxval = 100, step = 5, group = G_RISK, inline = "so")
+float  tp2Pct     = input.float(25, "", minval = 0, maxval = 100, step = 5, group = G_RISK, inline = "so", tooltip = "Share of the position closed at TP1 and TP2. Whatever is left runs to TP3 or the stop. Drives the R statistics.")
+string trailMode  = input.string("Breakeven after TP1", "Stop management", options = ["Fixed stop", "Breakeven after TP1", "Stepped trail (BE, then TP1)"], group = G_RISK, tooltip = "Stepped trail: stop moves to entry after TP1, then to TP1 after TP2.")
+string oppMode    = input.string("Reverse", "Opposite signal during a trade", options = ["Reverse", "Ignore"], group = G_RISK)
+int    maxBarsIn  = input.int(0, "Time stop: max bars in a trade (0 = off)", minval = 0, group = G_RISK)
+
+string G_SIZE = "⑨  POSITION SIZING"
+float  acctSize   = input.float(25000, "Account size", minval = 1, group = G_SIZE)
+float  riskPct    = input.float(1.0, "Risk per trade %", minval = 0.01, step = 0.1, group = G_SIZE, tooltip = "Shares = (account × risk %) ÷ (entry − stop).")
+float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, step = 5, group = G_SIZE, tooltip = "Caps the position value. Raise above 100 if you trade on margin.")
+
+string G_QUAL = "⑩  SIGNAL QUALITY"
+string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nC shows every signal that passes the hard filters.")
+int    cooldown   = input.int(3, "Cooldown after a signal (bars)", minval = 0, group = G_QUAL)
+bool   confirmClose = input.bool(true, "Confirm signals on bar close (non-repainting)", group = G_QUAL, tooltip = "On = a signal appears only once its bar has closed and never disappears.\nOff = signals can appear intrabar and vanish again before the close.")
+bool   earnBlock  = input.bool(false, "Block signals this many days before earnings", group = G_QUAL, inline = "earn")
+int    earnDays   = input.int(2, "", minval = 0, maxval = 30, group = G_QUAL, inline = "earn", tooltip = "Uses the date of the next scheduled earnings report, so it only affects current signals, not history.")
+
+string G_VIS = "⑪  VISUALS"
+bool   showSignals = input.bool(true, "Signal labels", group = G_VIS)
+bool   showTrades  = input.bool(true, "Trade zones (entry, stop, targets)", group = G_VIS)
+bool   showEmas    = input.bool(true, "EMAs", group = G_VIS)
+bool   showCloud   = input.bool(true, "Trend cloud", group = G_VIS)
+bool   showVwap    = input.bool(true, "VWAP", group = G_VIS)
+bool   showBands   = input.bool(false, "VWAP bands (1 and 2 standard deviations)", group = G_VIS)
+bool   showKey     = input.bool(true, "Day levels (PDH / PDL, pre-market, opening range)", group = G_VIS)
+bool   showLiq     = input.bool(true, "Liquidity levels and sweep marks", group = G_VIS)
+bool   showTL      = input.bool(true, "Trendlines", group = G_VIS)
+bool   colorBars   = input.bool(false, "Colour bars by trend", group = G_VIS)
+int    projBars    = input.int(12, "Trade zone projection (bars)", minval = 2, maxval = 100, group = G_VIS)
+int    keepTrades  = input.int(30, "Past trade zones to keep", minval = 0, maxval = 200, group = G_VIS)
+string palette     = input.string("Emerald / Rose", "Colour palette", options = ["Emerald / Rose", "TradingView green / red", "Blue / Orange (colour-blind safe)", "Cyan / Magenta"], group = G_VIS, tooltip = "Bull / bear colours for signals, trade zones, levels and the dashboard. Individual plot colours can also be changed in the Style tab.")
+color  bullCol     = switch palette
+    "TradingView green / red" => #089981
+    "Blue / Orange (colour-blind safe)" => #2f81f7
+    "Cyan / Magenta" => #00bcd4
+    => #0ecb81
+color  bearCol     = switch palette
+    "TradingView green / red" => #f23645
+    "Blue / Orange (colour-blind safe)" => #f0883e
+    "Cyan / Magenta" => #e040fb
+    => #f6465d
+color  neutCol     = #848e9c
+
+string G_DASH = "⑫  DASHBOARD"
+bool   showDash    = input.bool(true, "Show dashboard", group = G_DASH)
+string dashPos     = input.string("Top right", "Position / size", options = ["Top right", "Middle right", "Bottom right", "Top left", "Middle left", "Bottom left", "Top center", "Bottom center"], group = G_DASH, inline = "d")
+string dashSize    = input.string("Small", "", options = ["Tiny", "Small", "Normal", "Large"], group = G_DASH, inline = "d")
+string dashTheme   = input.string("Dark", "Theme", options = ["Dark", "Light"], group = G_DASH)
+bool   showStats   = input.bool(true, "Performance statistics", group = G_DASH)
+bool   showGrades  = input.bool(true, "Results by grade", group = G_DASH)
+
+string G_ALERT = "⑬  ALERTS"
+bool   alertJson   = input.bool(false, "Send alert() messages as JSON (for webhooks)", group = G_ALERT, tooltip = "Create an alert with the condition 'Any alert() function call' to receive every event with full trade details.\nNamed alert conditions (BUY, SELL, TP hits, stop, sweeps...) are also available in the alert dialog.")
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  HELPERS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+f_px(float p) => str.tostring(p, format.mintick)
+f_r(float r)  => (r >= 0 ? "+" : "") + str.tostring(r, "0.00") + "R"
+f_pc(float p) => (p >= 0 ? "+" : "") + str.tostring(p, "0.00") + "%"
+f_mark(bool ok) => ok ? "✔ " : "✖ "
+f_grade(float s) => s >= 85 ? "A+" : s >= 70 ? "A" : s >= 55 ? "B" : "C"
+f_gradeIdx(string g) => g == "A+" ? 0 : g == "A" ? 1 : g == "B" ? 2 : 3
+f_tfName(string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s < 60 ? str.tostring(s) + "s" : s < 3600 ? str.tostring(s / 60) + "m" : s < 86400 ? str.tostring(s / 3600) + "h" : s < 604800 ? (s == 86400 ? "D" : str.tostring(s / 86400) + "D") : s < 2419200 ? "W" : "M"
+
+float minScore = minGrade == "A+" ? 85 : minGrade == "A" ? 70 : minGrade == "B" ? 55 : 0
+float tp1R = tp1Rin
+float tp2R = math.max(tp2Rin, tp1R)
+float tp3R = math.max(tp3Rin, tp2R)
+float tp1Frac = tp1Pct / 100
+float tp2Frac = math.min(tp2Pct / 100, 1 - tp1Frac)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  CORE SERIES
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+bool  isIntraday = timeframe.isintraday
+int   tfSec      = timeframe.in_seconds()
+bool  isEquity   = syminfo.type == "stock" or syminfo.type == "fund" or syminfo.type == "dr"
+bool  newDay     = timeframe.change("1D")
+
+float emaFast = ta.ema(close, emaFastLen)
+float emaSlow = ta.ema(close, emaSlowLen)
+float emaPb   = ta.ema(close, emaPbLen)
+float atr     = ta.atr(atrLen)
+float rsi     = ta.rsi(close, 14)
+[diP, diM, adx] = ta.dmi(adxLen, adxLen)
+
+bool  trendUp     = emaFast > emaSlow
+bool  trendDn     = emaFast < emaSlow
+bool  fastRising  = emaFast > emaFast[5]
+bool  fastFalling = emaFast < emaFast[5]
+float emaSpread   = math.abs(emaFast - emaSlow)
+float rng         = high - low
+float closePos    = rng > 0 ? (close - low) / rng : 0.5
+bool  bullBar     = close > open
+bool  bearBar     = close < open
+bool  strongBull  = bullBar and closePos >= 0.6
+bool  strongBear  = bearBar and closePos <= 0.4
+float loN         = ta.lowest(low, structLen)
+float hiN         = ta.highest(high, structLen)
+
+// ── Higher timeframes (last completed HTF bar → no repainting) ─────────────────────────────────
+string htf1Auto = tfSec < 300 ? "15" : tfSec < 900 ? "60" : tfSec < 3600 ? "240" : tfSec < 86400 ? "1D" : tfSec < 604800 ? "1W" : "1M"
+string htf2Auto = tfSec < 300 ? "60" : tfSec < 900 ? "240" : tfSec < 3600 ? "1D" : tfSec < 86400 ? "1W" : tfSec < 604800 ? "1M" : "3M"
+string htf1 = htfAuto ? htf1Auto : htf1In
+string htf2 = htfAuto ? htf2Auto : htf2In
+bool   htf1Valid = timeframe.in_seconds(htf1) > tfSec
+bool   htf2Valid = timeframe.in_seconds(htf2) > tfSec
+
+f_htf() => [ta.ema(close, htfFastLen)[1], ta.ema(close, htfSlowLen)[1], close[1]]
+f_dir(float f, float s, float c) => na(f) or na(c) ? 0 : na(s) ? (c > f ? 1 : c < f ? -1 : 0) : (f > s ? 1 : f < s ? -1 : 0)
+
+[h1F, h1S, h1C] = request.security(syminfo.tickerid, htf1Valid ? htf1 : timeframe.period, f_htf(), lookahead = barmerge.lookahead_on)
+[h2F, h2S, h2C] = request.security(syminfo.tickerid, htf2Valid ? htf2 : timeframe.period, f_htf(), lookahead = barmerge.lookahead_on)
+int htf1Dir = htf1Valid ? f_dir(h1F, h1S, h1C) : 0
+int htf2Dir = htf2Valid ? f_dir(h2F, h2S, h2C) : 0
+
+// ── Market context ─────────────────────────────────────────────────────────────────────────────
+[mkF, mkS, mkRoc] = request.security(mktSym, timeframe.period, [ta.ema(close, emaFastLen), ta.ema(close, emaSlowLen), ta.roc(close, rsLen)], ignore_invalid_symbol = true)
+int   mktDir = not useMktCtx or na(mkF) or na(mkS) ? 0 : mkF > mkS ? 1 : mkF < mkS ? -1 : 0
+float rs     = ta.roc(close, rsLen) - mkRoc
+
+// ── Relative volume ────────────────────────────────────────────────────────────────────────────
+bool  hasVol     = not na(volume)
+float volSma     = ta.sma(volume, volLen)
+float rvolSimple = volSma > 0 ? volume / volSma : na
+
+int   todDays  = math.min(volLen, 30)
+bool  todAvail = isIntraday and tfSec >= 60 and rvolMode == "Time-of-day (auto)"
+float tfMin    = tfSec / 60.0
+int   todSlots = todAvail ? int(math.ceil(1440.0 / tfMin)) : 1
+var array<float> todVol = array.new<float>(todSlots * todDays, na)
+var array<float> todCum = array.new<float>(todSlots * todDays, na)
+var int   dayIdx = 0
+var float cumVol = 0.0
+if newDay
+    dayIdx += 1
+cumVol := newDay ? nz(volume) : cumVol + nz(volume)
+
+float todAvg    = na
+float todCumAvg = na
+if todAvail
+    int slot = int(math.floor((hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)) / tfMin))
+    int base = math.min(slot, todSlots - 1) * todDays
+    float sV = 0.0
+    float sC = 0.0
+    int   nV = 0
+    for i = 0 to todDays - 1
+        float v = todVol.get(base + i)
+        if not na(v)
+            sV += v
+            sC += nz(todCum.get(base + i))
+            nV += 1
+    if nV >= 3
+        todAvg := sV / nV
+        todCumAvg := sC / nV
+    if barstate.isconfirmed
+        todVol.set(base + dayIdx % todDays, nz(volume))
+        todCum.set(base + dayIdx % todDays, cumVol)
+
+bool  useTod  = todAvail and not na(todAvg) and todAvg > 0
+float rvol    = not hasVol ? na : useTod ? volume / todAvg : rvolSimple
+float dayRvol = todAvail and not na(todCumAvg) and todCumAvg > 0 ? cumVol / todCumAvg : na
+bool  volOK   = not hasVol or na(rvol) or rvol >= volMult
+
+// ── VWAP ───────────────────────────────────────────────────────────────────────────────────────
+string vwapTf = switch vwapAnchor
+    "Session" => "1D"
+    "Week" => "1W"
+    "Month" => "1M"
+    "Quarter" => "3M"
+    "Year" => "12M"
+    => isIntraday ? "1D" : timeframe.isdaily ? "3M" : timeframe.isweekly ? "12M" : ""
+bool vwapOn = vwapTf != "" and timeframe.in_seconds(vwapTf == "" ? "12M" : vwapTf) > tfSec
+[vwapV, vwapUp1, vwapDn1] = ta.vwap(hlc3, timeframe.change(vwapOn ? vwapTf : "12M"), 1.0)
+bool  vwapOK = vwapOn and not na(vwapV)
+float vwapSd = vwapUp1 - vwapV
+
+// ── Session rules ──────────────────────────────────────────────────────────────────────────────
+bool inWin     = not na(time(timeframe.period, winSess, syminfo.timezone))
+bool inLunch   = not na(time(timeframe.period, lunchSess, syminfo.timezone))
+bool sessionOK = not isIntraday or ((not rthOnly or session.ismarket) and (not isEquity or ((not useWin or inWin) and (not useLunch or not inLunch))))
+bool eodOn     = isIntraday and isEquity and (eodMode == "On" or (eodMode == "Auto" and tfSec < 3600))
+bool eodNow    = eodOn and session.islastbar_regular
+
+// ── Earnings ───────────────────────────────────────────────────────────────────────────────────
+float earnT       = earnings.future_time
+bool  earnBlocked = earnBlock and not na(earnT) and time >= earnT - earnDays * 86400000 and time <= earnT + 86400000
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  DAY LEVELS  (previous day, pre-market, opening range)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+var float dHi = na
+var float dLo = na
+var float pdh = na
+var float pdl = na
+var float pmh = na
+var float pml = na
+var float orh = na
+var float orl = na
+var bool  orDone   = false
+var int   rthStart = na
+bool addPM = false
+bool addOR = false
+if isIntraday
+    if newDay
+        pdh := dHi
+        pdl := dLo
+        dHi := na
+        dLo := na
+        pmh := na
+        pml := na
+        orh := na
+        orl := na
+        orDone := false
+        rthStart := na
+    if session.ispremarket
+        pmh := na(pmh) ? high : math.max(pmh, high)
+        pml := na(pml) ? low : math.min(pml, low)
+    if session.ismarket
+        if na(rthStart)
+            rthStart := time
+            addPM := true
+        dHi := na(dHi) ? high : math.max(dHi, high)
+        dLo := na(dLo) ? low : math.min(dLo, low)
+        bool inOR = time < rthStart + orMin * 60000
+        if not orDone and inOR
+            orh := na(orh) ? high : math.max(orh, high)
+            orl := na(orl) ? low : math.min(orl, low)
+        if not orDone and not inOR
+            orDone := true
+            addOR := true
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  LIQUIDITY LEVELS  (sweep / break engine)
+//  Every level resolves one of two ways:
+//    sweep  = price trades beyond it and closes back inside   → reversal trigger
+//    break  = price closes beyond it and holds                → continuation trigger
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+type Level
+    float  price
+    int    side
+    string tag
+    int    prio
+    int    x1
+    int    state  = 0
+    int    brkBar = 0
+    line   ln
+
+var array<Level> levels    = array.new<Level>()
+var array<line>  deadLines = array.new<line>()
+
+f_addLevel(float p, int side, string tag, int prio, int x1) =>
+    if not na(p)
+        line l = na
+        if prio == 1 and showLiq
+            l := line.new(x1, p, bar_index, p, color = color.new(side == 1 ? bearCol : bullCol, 35), style = line.style_dotted, width = 1)
+        levels.push(Level.new(p, side, tag, prio, x1, 0, 0, l))
+
+f_retire(Level L, bool swept) =>
+    if not na(L.ln)
+        if swept
+            L.ln.set_x2(bar_index)
+            L.ln.set_style(line.style_dashed)
+            L.ln.set_color(color.new(neutCol, 30))
+            deadLines.push(L.ln)
+            if deadLines.size() > 40
+                line.delete(deadLines.shift())
+        else
+            L.ln.delete()
+
+f_dropDayLevels() =>
+    if levels.size() > 0
+        for i = levels.size() - 1 to 0
+            Level L = levels.get(i)
+            if L.prio > 1
+                levels.remove(i)
+
+f_capSwings(int side) =>
+    int cnt = 0
+    int oldest = -1
+    if levels.size() > 0
+        for i = levels.size() - 1 to 0
+            Level L = levels.get(i)
+            if L.prio == 1 and L.side == side
+                cnt += 1
+                oldest := i
+    if cnt > liqMax and oldest >= 0
+        f_retire(levels.get(oldest), false)
+        levels.remove(oldest)
+
+// day levels enter the book before this bar is evaluated
+if isIntraday and newDay
+    f_dropDayLevels()
+    f_addLevel(pdh, 1, "PDH", 3, bar_index)
+    f_addLevel(pdl, -1, "PDL", 3, bar_index)
+if addPM
+    f_addLevel(pmh, 1, "PMH", 2, bar_index)
+    f_addLevel(pml, -1, "PML", 2, bar_index)
+if addOR
+    f_addLevel(orh, 1, "ORH", 2, bar_index)
+    f_addLevel(orl, -1, "ORL", 2, bar_index)
+
+bool   evSwBull = false
+bool   evSwBear = false
+bool   evBkBull = false
+bool   evBkBear = false
+int    swBullPrio = 0
+int    swBearPrio = 0
+int    bkBullPrio = 0
+int    bkBearPrio = 0
+string swBullTag = ""
+string swBearTag = ""
+string bkBullTag = ""
+string bkBearTag = ""
+
+if levels.size() > 0
+    for i = levels.size() - 1 to 0
+        Level L = levels.get(i)
+        bool isHigh  = L.side == 1
+        bool beyond  = isHigh ? high > L.price : low < L.price
+        bool inside  = isHigh ? close < L.price : close > L.price
+        bool outside = isHigh ? close > L.price : close < L.price
+        bool expired = L.state == 1 and bar_index - L.brkBar > reclaimBars
+        bool swept   = (L.state == 0 and beyond and inside) or (L.state == 1 and not expired and inside)
+        bool broke   = L.state == 0 and beyond and outside
+        bool done    = swept or expired or (L.prio == 1 and bar_index - L.x1 > liqMaxAge)
+        if broke
+            L.state := 1
+            L.brkBar := bar_index
+        if swept and isHigh
+            evSwBear := true
+            if L.prio > swBearPrio
+                swBearPrio := L.prio
+                swBearTag := L.tag
+        if swept and not isHigh
+            evSwBull := true
+            if L.prio > swBullPrio
+                swBullPrio := L.prio
+                swBullTag := L.tag
+        if broke and isHigh
+            evBkBull := true
+            if L.prio > bkBullPrio
+                bkBullPrio := L.prio
+                bkBullTag := L.tag
+        if broke and not isHigh
+            evBkBear := true
+            if L.prio > bkBearPrio
+                bkBearPrio := L.prio
+                bkBearTag := L.tag
+        if done
+            f_retire(L, swept)
+            levels.remove(i)
+        if not done and not na(L.ln)
+            L.ln.set_x2(bar_index)
+
+// new swing levels join after the bar is evaluated
+float sph = ta.pivothigh(high, swingLen, swingLen)
+float spl = ta.pivotlow(low, swingLen, swingLen)
+if not na(sph)
+    f_addLevel(sph, 1, "HIGH", 1, bar_index - swingLen)
+    f_capSwings(1)
+if not na(spl)
+    f_addLevel(spl, -1, "LOW", 1, bar_index - swingLen)
+    f_capSwings(-1)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  AUTO TRENDLINES  (pivot-anchored, touch-validated)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+type Pivot
+    int   x
+    float y
+
+type Trendline
+    int   x1
+    float y1
+    int   x2
+    float y2
+    float slope
+    int   touches
+    line  ln
+
+int   TL_MAX_PIVOTS = 10
+int   TL_MAX_BARS   = 200
+float tlTol = atr * 0.2
+
+var array<Pivot> tlHighs = array.new<Pivot>()
+var array<Pivot> tlLows  = array.new<Pivot>()
+var array<line>  deadTLs = array.new<line>()
+var Trendline resTL = na
+var Trendline supTL = na
+
+// side = 1 → falling resistance through pivot highs · side = -1 → rising support through pivot lows
+f_findTL(array<Pivot> pivs, int side, float tol) =>
+    Trendline best = na
+    int n = pivs.size()
+    if n >= 2
+        Pivot pj = pivs.get(n - 1)
+        int bestTouches = 0
+        int bestSpan = 0
+        for i = n - 2 to 0
+            Pivot pi = pivs.get(i)
+            float m = (pj.y - pi.y) / (pj.x - pi.x)
+            if side == 1 ? m < 0 : m > 0
+                bool valid = true
+                int touches = 2
+                if i + 1 <= n - 2
+                    for k = i + 1 to n - 2
+                        Pivot pk = pivs.get(k)
+                        float dk = side * (pk.y - (pi.y + m * (pk.x - pi.x)))
+                        if dk > tol
+                            valid := false
+                            break
+                        if math.abs(dk) <= tol
+                            touches += 1
+                if valid
+                    for b = 0 to tlLen - 1
+                        if side * (close[b] - (pj.y + m * (bar_index - b - pj.x))) > 0
+                            valid := false
+                            break
+                if valid and (touches > bestTouches or (touches == bestTouches and pj.x - pi.x > bestSpan))
+                    bestTouches := touches
+                    bestSpan := pj.x - pi.x
+                    best := Trendline.new(pi.x, pi.y, pj.x, pj.y, m, touches, na)
+    best
+
+f_killTL(Trendline t, bool broken) =>
+    if not na(t)
+        if not na(t.ln)
+            if broken
+                t.ln.set_extend(extend.none)
+                t.ln.set_style(line.style_dashed)
+                deadTLs.push(t.ln)
+                if deadTLs.size() > 20
+                    line.delete(deadTLs.shift())
+            else
+                t.ln.delete()
+
+f_drawTL(Trendline t, color c) =>
+    if showTL
+        t.ln := line.new(t.x1, t.y1, t.x2, t.y2, extend = extend.right, color = color.new(c, 20), style = line.style_solid, width = t.touches >= 3 ? 2 : 1)
+
+// 1) existing lines: break / expiry
+bool evTlUp = false
+bool evTlDn = false
+if not na(resTL)
+    float yNow   = resTL.y2 + resTL.slope * (bar_index - resTL.x2)
+    bool  broken = close > yNow
+    bool  stale  = not broken and (bar_index - resTL.x2 > TL_MAX_BARS or yNow <= 0)
+    if broken
+        evTlUp := true
+        resTL.ln.set_xy2(bar_index, yNow)
+    if broken or stale
+        f_killTL(resTL, broken)
+        resTL := na
+if not na(supTL)
+    float yNow   = supTL.y2 + supTL.slope * (bar_index - supTL.x2)
+    bool  broken = close < yNow
+    bool  stale  = not broken and bar_index - supTL.x2 > TL_MAX_BARS
+    if broken
+        evTlDn := true
+        supTL.ln.set_xy2(bar_index, yNow)
+    if broken or stale
+        f_killTL(supTL, broken)
+        supTL := na
+
+// 2) new pivots: search for a better line
+float tph = ta.pivothigh(high, tlLen, tlLen)
+float tpl = ta.pivotlow(low, tlLen, tlLen)
+if not na(tph)
+    tlHighs.push(Pivot.new(bar_index - tlLen, tph))
+    if tlHighs.size() > TL_MAX_PIVOTS
+        tlHighs.shift()
+    Trendline cand = f_findTL(tlHighs, 1, tlTol)
+    bool better = not na(cand) and cand.touches >= tlMinTouch
+    // a pivot that pokes through the current line invalidates it
+    bool pierced = not better and not na(resTL) and tph > resTL.y2 + resTL.slope * (bar_index - tlLen - resTL.x2) + tlTol
+    if better or pierced
+        f_killTL(resTL, false)
+        resTL := na
+    if better
+        resTL := cand
+        f_drawTL(resTL, bearCol)
+if not na(tpl)
+    tlLows.push(Pivot.new(bar_index - tlLen, tpl))
+    if tlLows.size() > TL_MAX_PIVOTS
+        tlLows.shift()
+    Trendline cand = f_findTL(tlLows, -1, tlTol)
+    bool better = not na(cand) and cand.touches >= tlMinTouch
+    bool pierced = not better and not na(supTL) and tpl < supTL.y2 + supTL.slope * (bar_index - tlLen - supTL.x2) - tlTol
+    if better or pierced
+        f_killTL(supTL, false)
+        supTL := na
+    if better
+        supTL := cand
+        f_drawTL(supTL, bullCol)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  CONFLUENCE SCORE  (0-100, re-weighted when a factor is unavailable)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+f_score(int dir) =>
+    float e = 0.0
+    float a = 0.0
+    bool tOK = dir == 1 ? trendUp : trendDn
+    // trend structure · 20
+    a += 20
+    e += tOK ? 10 : 0
+    e += (dir == 1 ? fastRising : fastFalling) ? 5 : 0
+    e += tOK and emaSpread >= atr * 0.5 ? 5 : 0
+    // trend strength · 10
+    a += 10
+    e += adx >= adxMin ? 6 : 0
+    e += (dir == 1 ? diP > diM : diM > diP) ? 4 : 0
+    // higher timeframes · 15 + 10
+    if htf1Dir != 0
+        a += 15
+        e += htf1Dir == dir ? 15 : 0
+    if htf2Dir != 0
+        a += 10
+        e += htf2Dir == dir ? 10 : 0
+    // volume · 15
+    if hasVol and not na(rvol)
+        a += 15
+        e += rvol >= volMult * 2 ? 15 : rvol >= volMult ? 10 : rvol >= 1 ? 4 : 0
+    // vwap · 10
+    if vwapOK
+        a += 10
+        e += (dir == 1 ? close > vwapV : close < vwapV) ? 10 : 0
+    // market · 10
+    if mktDir != 0
+        a += 10
+        e += mktDir == dir ? 7 : 0
+        e += not na(rs) and (dir == 1 ? rs > 0 : rs < 0) ? 3 : 0
+    // momentum · 5
+    a += 5
+    e += (dir == 1 ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) ? 5 : 0
+    // candle · 5
+    a += 5
+    e += (dir == 1 ? strongBull : strongBear) ? 5 : 0
+    a > 0 ? 100 * e / a : 0.0
+
+f_checklist(int dir) =>
+    bool   up = dir == 1
+    string s  = ""
+    s := s + f_mark(up ? trendUp : trendDn) + "Trend: EMA " + str.tostring(emaFastLen) + (trendUp ? " above " : " below ") + "EMA " + str.tostring(emaSlowLen) + ((up ? fastRising : fastFalling) ? ", sloping with the trade" : "") + "\n"
+    s := s + f_mark(adx >= adxMin) + "ADX " + str.tostring(adx, "0") + ((up ? diP > diM : diM > diP) ? " (DI agrees)" : " (DI disagrees)") + "\n"
+    if htf1Valid
+        s := s + f_mark(htf1Dir == dir) + "HTF " + f_tfName(htf1) + ": " + (htf1Dir == 1 ? "bullish" : htf1Dir == -1 ? "bearish" : "n/a") + "\n"
+    if htf2Valid
+        s := s + f_mark(htf2Dir == dir) + "HTF " + f_tfName(htf2) + ": " + (htf2Dir == 1 ? "bullish" : htf2Dir == -1 ? "bearish" : "n/a") + "\n"
+    if hasVol and not na(rvol)
+        s := s + f_mark(rvol >= volMult) + "Volume: " + str.tostring(rvol, "0.00") + "x " + (useTod ? "vs same time of day" : "vs average") + "\n"
+    if vwapOK
+        s := s + f_mark(up ? close > vwapV : close < vwapV) + "VWAP: price " + (close > vwapV ? "above" : "below") + "\n"
+    if mktDir != 0
+        s := s + f_mark(mktDir == dir) + "Market: " + (mktDir == 1 ? "bullish" : "bearish") + (na(rs) ? "" : ", relative strength " + f_pc(rs)) + "\n"
+    s := s + f_mark(up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) + "RSI " + str.tostring(rsi, "0") + "\n"
+    s := s + f_mark(up ? strongBull : strongBear) + "Candle closes " + (up ? "near its high" : "near its low")
+    s
+
+float baseL = f_score(1)
+float baseS = f_score(-1)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  SETUPS → SIGNALS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+bool crossUpPb = ta.crossover(close, emaPb)
+bool crossDnPb = ta.crossunder(close, emaPb)
+bool crossUpVw = ta.crossover(close, vwapV)
+bool crossDnVw = ta.crossunder(close, vwapV)
+
+bool pbL = enPB and trendUp and crossUpPb and bullBar and close > emaSlow
+bool pbS = enPB and trendDn and crossDnPb and bearBar and close < emaSlow
+bool swL = enSweep and evSwBull and (trendUp or ctSweep)
+bool swS = enSweep and evSwBear and (trendDn or ctSweep)
+bool bkL = enBrk and evBkBull and (bkBullPrio > 1 or brkSwings) and trendUp and strongBull
+bool bkS = enBrk and evBkBear and (bkBearPrio > 1 or brkSwings) and trendDn and strongBear
+bool vwL = enVwap and vwapOK and trendUp and crossUpVw and bullBar
+bool vwS = enVwap and vwapOK and trendDn and crossDnVw and bearBar
+bool tlL = enTL and evTlUp and trendUp
+bool tlS = enTL and evTlDn and trendDn
+
+int nL = (pbL ? 1 : 0) + (swL ? 1 : 0) + (bkL ? 1 : 0) + (vwL ? 1 : 0) + (tlL ? 1 : 0)
+int nS = (pbS ? 1 : 0) + (swS ? 1 : 0) + (bkS ? 1 : 0) + (vwS ? 1 : 0) + (tlS ? 1 : 0)
+
+f_setupName(bool sw, string swTag, bool bk, string bkTag, bool tl, bool vw, bool pb) =>
+    string s = ""
+    if sw
+        s := "SWEEP " + swTag
+    if bk
+        s := s + (s == "" ? "" : " + ") + "BREAK " + bkTag
+    if tl
+        s := s + (s == "" ? "" : " + ") + "TRENDLINE"
+    if vw
+        s := s + (s == "" ? "" : " + ") + "VWAP"
+    if pb
+        s := s + (s == "" ? "" : " + ") + "PULLBACK"
+    s
+
+// each extra setup firing on the same bar adds 5 points
+float scoreL = math.min(100, baseL + 5 * math.max(nL - 1, 0))
+float scoreS = math.min(100, baseS + 5 * math.max(nS - 1, 0))
+
+bool fltL = (not useHtf or not htf1Valid or htf1Dir == 1) and (not useHtf2 or not htf2Valid or htf2Dir == 1) and (not useVol or volOK) and (not useAdx or adx >= adxMin) and (not useMktFlt or mktDir >= 0) and (not useVwapFlt or not vwapOK or close > vwapV)
+bool fltS = (not useHtf or not htf1Valid or htf1Dir == -1) and (not useHtf2 or not htf2Valid or htf2Dir == -1) and (not useVol or volOK) and (not useAdx or adx >= adxMin) and (not useMktFlt or mktDir <= 0) and (not useVwapFlt or not vwapOK or close < vwapV)
+
+var int   lastSigBar = na
+var int   dayTrades  = 0
+var float dayR       = 0.0
+if newDay
+    dayTrades := 0
+    dayR := 0.0
+
+bool warm    = bar_index >= emaSlowLen
+bool coolOK  = na(lastSigBar) or bar_index - lastSigBar > cooldown
+bool dayOK   = not isIntraday or ((maxTradesDay == 0 or dayTrades < maxTradesDay) and (maxDayLossR == 0 or dayR > -maxDayLossR))
+bool gate    = warm and sessionOK and dayOK and coolOK and not earnBlocked and not eodNow and (not confirmClose or barstate.isconfirmed)
+
+bool rawL = nL > 0 and fltL and tradeDir != "Short only" and gate and scoreL >= minScore
+bool rawS = nS > 0 and fltS and tradeDir != "Long only" and gate and scoreS >= minScore
+bool sigL = rawL and (not rawS or scoreL > scoreS or (scoreL == scoreS and trendUp))
+bool sigS = rawS and not sigL
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  TRADE ENGINE  (one position at a time, tracked to its outcome)
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+type Trade
+    int    dir
+    int    bar0
+    float  entry
+    float  stop0
+    float  stop
+    float  risk
+    float  tp1
+    float  tp2
+    float  tp3
+    float  qty
+    float  score
+    string grade
+    string setup
+    bool   hit1    = false
+    bool   hit2    = false
+    bool   hit3    = false
+    float  remain  = 1.0
+    float  realR   = 0.0
+    string exitWhy = ""
+    float  exitPx  = na
+    box    bxP
+    box    bxR
+    line   ln1
+    line   ln2
+    label  lbE
+    label  lbS
+    label  lb1
+    label  lb2
+    label  lb3
+
+type Stats
+    int   n      = 0
+    int   wins   = 0
+    int   tp1    = 0
+    int   tp2    = 0
+    int   tp3    = 0
+    float sumR   = 0.0
+    float grossW = 0.0
+    float grossL = 0.0
+    array<int>   gN
+    array<int>   gW
+    array<float> gR
+
+var Trade        cur   = na
+var array<Trade> hist  = array.new<Trade>()
+var Stats        stats = Stats.new(gN = array.new<int>(4, 0), gW = array.new<int>(4, 0), gR = array.new<float>(4, 0.0))
+
+method book(Trade t, float frac, float px) =>
+    float f = math.min(frac, t.remain)
+    t.realR += f * t.dir * (px - t.entry) / t.risk
+    t.remain -= f
+
+method closeOut(Trade t, float px, string why) =>
+    t.book(t.remain, px)
+    t.remain := 0.0
+    t.exitWhy := why
+    t.exitPx := px
+
+method record(Stats s, Trade t) =>
+    s.n += 1
+    s.sumR += t.realR
+    if t.realR > 0
+        s.wins += 1
+        s.grossW += t.realR
+    else
+        s.grossL -= t.realR
+    s.tp1 += t.hit1 ? 1 : 0
+    s.tp2 += t.hit2 ? 1 : 0
+    s.tp3 += t.hit3 ? 1 : 0
+    int g = f_gradeIdx(t.grade)
+    s.gN.set(g, s.gN.get(g) + 1)
+    s.gW.set(g, s.gW.get(g) + (t.realR > 0 ? 1 : 0))
+    s.gR.set(g, s.gR.get(g) + t.realR)
+
+f_stop(int d) =>
+    float aDist = atr * atrMult
+    float sDist = d == 1 ? close - (loN - atr * structBuf) : (hiN + atr * structBuf) - close
+    float dist = switch stopMode
+        "ATR" => aDist
+        "Structure" => sDist
+        => math.min(math.max(sDist, atr * hybMin), atr * math.max(hybMax, hybMin))
+    dist := math.max(nz(dist, aDist), syminfo.mintick * 2)
+    math.round_to_mintick(close - d * dist)
+
+f_qty(float risk) =>
+    float byRisk = acctSize * riskPct / 100 / (risk * syminfo.pointvalue)
+    float byCap  = acctSize * maxPosPct / 100 / (close * syminfo.pointvalue)
+    math.floor(math.min(byRisk, byCap))
+
+string unitTxt = isEquity ? " sh" : " units"
+
+f_lbl(float y, string txt, color c) =>
+    label.new(bar_index + projBars, y, txt, style = label.style_label_left, color = c, textcolor = color.white, size = size.small)
+
+f_open(int d, float sc, string su) =>
+    float st = f_stop(d)
+    float rk = math.abs(close - st)
+    Trade t = Trade.new(dir = d, bar0 = bar_index, entry = close, stop0 = st, stop = st, risk = rk, tp1 = math.round_to_mintick(close + d * rk * tp1R), tp2 = math.round_to_mintick(close + d * rk * tp2R), tp3 = math.round_to_mintick(close + d * rk * tp3R), qty = f_qty(rk), score = sc, grade = f_grade(sc), setup = su)
+    if showTrades
+        int x2 = bar_index + projBars
+        t.bxP := box.new(bar_index, math.max(t.entry, t.tp3), x2, math.min(t.entry, t.tp3), border_color = color.new(bullCol, 55), bgcolor = color.new(bullCol, 86))
+        t.bxR := box.new(bar_index, math.max(t.entry, t.stop0), x2, math.min(t.entry, t.stop0), border_color = color.new(bearCol, 55), bgcolor = color.new(bearCol, 86))
+        t.ln1 := line.new(bar_index, t.tp1, x2, t.tp1, color = color.new(bullCol, 30), style = line.style_dotted)
+        t.ln2 := line.new(bar_index, t.tp2, x2, t.tp2, color = color.new(bullCol, 30), style = line.style_dotted)
+        t.lbE := f_lbl(t.entry, "ENTRY " + f_px(t.entry) + " · " + t.grade + (t.qty > 0 ? " · " + str.tostring(t.qty, "#") + unitTxt : ""), color.new(neutCol, 10))
+        t.lbS := f_lbl(t.stop, "SL " + f_px(t.stop), color.new(bearCol, 10))
+        t.lb1 := f_lbl(t.tp1, "TP1 " + f_px(t.tp1), color.new(bullCol, 35))
+        t.lb2 := f_lbl(t.tp2, "TP2 " + f_px(t.tp2), color.new(bullCol, 35))
+        t.lb3 := f_lbl(t.tp3, "TP3 " + f_px(t.tp3), color.new(bullCol, 35))
+    t
+
+method refresh(Trade t) =>
+    if showTrades
+        int x2 = bar_index + projBars
+        t.bxP.set_right(x2)
+        t.bxR.set_right(x2)
+        t.ln1.set_x2(x2)
+        t.ln2.set_x2(x2)
+        t.lbE.set_x(x2)
+        t.lbS.set_xy(x2, t.stop)
+        t.lbS.set_text((t.stop == t.stop0 ? "SL " : t.stop == t.entry ? "SL → BE " : "SL → TRAIL ") + f_px(t.stop))
+        t.lb1.set_x(x2)
+        t.lb2.set_x(x2)
+        t.lb3.set_x(x2)
+        if t.hit1
+            t.lb1.set_text("TP1 ✓ " + f_px(t.tp1))
+            t.lb1.set_color(bullCol)
+        if t.hit2
+            t.lb2.set_text("TP2 ✓ " + f_px(t.tp2))
+            t.lb2.set_color(bullCol)
+
+method wipe(Trade t) =>
+    t.bxP.delete()
+    t.bxR.delete()
+    t.ln1.delete()
+    t.ln2.delete()
+
+method freeze(Trade t) =>
+    t.bxP.set_right(bar_index)
+    t.bxR.set_right(bar_index)
+    t.ln1.set_x2(bar_index)
+    t.ln2.set_x2(bar_index)
+    t.lbE.delete()
+    t.lbS.delete()
+    t.lb1.delete()
+    t.lb2.delete()
+    t.lb3.delete()
+    if showTrades
+        color rc = t.realR > 0.005 ? bullCol : t.realR < -0.005 ? bearCol : neutCol
+        label.new(bar_index, t.exitPx, t.exitWhy + " " + f_r(t.realR), style = t.exitPx >= t.entry ? label.style_label_down : label.style_label_up, color = color.new(rc, 15), textcolor = color.white, size = size.small, tooltip = (t.dir == 1 ? "LONG " : "SHORT ") + t.grade + " · " + t.setup + "\nEntry " + f_px(t.entry) + " → exit " + f_px(t.exitPx) + "\nBars held: " + str.tostring(bar_index - t.bar0) + "\nResult: " + f_r(t.realR))
+
+// ── manage the open trade ──────────────────────────────────────────────────────────────────────
+//  Conservative intrabar rule: if a bar touches both the stop and a target, the stop is assumed first.
+//  Gaps are filled at the open (worse for stops, better for targets), like a real stop / limit order.
+bool evTp1    = false
+bool evTp2    = false
+bool evTp3    = false
+bool evStop   = false
+bool evClosed = false
+string closedMsg = ""
+
+if not na(cur) and bar_index > cur.bar0
+    int  d       = cur.dir
+    bool stopHit = d == 1 ? low <= cur.stop : high >= cur.stop
+    if stopHit
+        string why = cur.stop == cur.stop0 ? "SL" : cur.stop == cur.entry ? "BE" : "TRAIL"
+        cur.closeOut(d == 1 ? math.min(open, cur.stop) : math.max(open, cur.stop), why)
+        evStop := true
+    if not stopHit and not cur.hit1 and (d == 1 ? high >= cur.tp1 : low <= cur.tp1)
+        float px = d == 1 ? math.max(open, cur.tp1) : math.min(open, cur.tp1)
+        cur.hit1 := true
+        evTp1 := true
+        if tp1Frac >= cur.remain
+            cur.closeOut(px, "TP1")
+        if cur.remain > 0
+            cur.book(tp1Frac, px)
+    if not stopHit and cur.hit1 and not cur.hit2 and cur.remain > 0 and (d == 1 ? high >= cur.tp2 : low <= cur.tp2)
+        float px = d == 1 ? math.max(open, cur.tp2) : math.min(open, cur.tp2)
+        cur.hit2 := true
+        evTp2 := true
+        if tp2Frac >= cur.remain
+            cur.closeOut(px, "TP2")
+        if cur.remain > 0
+            cur.book(tp2Frac, px)
+    if not stopHit and cur.hit2 and not cur.hit3 and cur.remain > 0 and (d == 1 ? high >= cur.tp3 : low <= cur.tp3)
+        cur.hit3 := true
+        evTp3 := true
+        cur.closeOut(d == 1 ? math.max(open, cur.tp3) : math.min(open, cur.tp3), "TP3")
+    // stop adjustments take effect from the next bar
+    if cur.remain > 0 and cur.hit1 and trailMode != "Fixed stop"
+        float ns = trailMode == "Stepped trail (BE, then TP1)" and cur.hit2 ? cur.tp1 : cur.entry
+        cur.stop := d == 1 ? math.max(cur.stop, ns) : math.min(cur.stop, ns)
+    if cur.remain > 0 and eodNow
+        cur.closeOut(close, "EOD")
+    if cur.remain > 0 and maxBarsIn > 0 and bar_index - cur.bar0 >= maxBarsIn
+        cur.closeOut(close, "TIME")
+
+if not na(cur)
+    if cur.remain > 0 and oppMode == "Reverse" and (cur.dir == 1 ? sigS : sigL)
+        cur.closeOut(close, "REV")
+    if cur.remain <= 0
+        stats.record(cur)
+        dayR += cur.realR
+        evClosed := true
+        closedMsg := (cur.dir == 1 ? "LONG" : "SHORT") + " closed (" + cur.exitWhy + ") at " + f_px(cur.exitPx) + ", result " + f_r(cur.realR)
+        cur.freeze()
+        hist.push(cur)
+        if hist.size() > keepTrades
+            Trade old = hist.shift()
+            old.wipe()
+        cur := na
+
+// ── open a new trade ───────────────────────────────────────────────────────────────────────────
+bool buySignal  = sigL and na(cur)
+bool sellSignal = sigS and na(cur)
+string sigSetup = ""
+string sigTip   = ""
+if buySignal or sellSignal
+    int d = buySignal ? 1 : -1
+    sigSetup := buySignal ? f_setupName(swL, swBullTag, bkL, bkBullTag, tlL, vwL, pbL) : f_setupName(swS, swBearTag, bkS, bkBearTag, tlS, vwS, pbS)
+    cur := f_open(d, buySignal ? scoreL : scoreS, sigSetup)
+    lastSigBar := bar_index
+    dayTrades += 1
+    sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? "\nSize " + str.tostring(cur.qty, "#") + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + ")" : "") + "\n\n" + f_checklist(d)
+    if showSignals
+        color gc = color.new(buySignal ? bullCol : bearCol, cur.grade == "A+" ? 0 : cur.grade == "A" ? 15 : cur.grade == "B" ? 35 : 55)
+        label.new(bar_index, na, (buySignal ? "BUY " : "SELL ") + cur.grade, yloc = buySignal ? yloc.belowbar : yloc.abovebar, style = buySignal ? label.style_label_up : label.style_label_down, color = gc, textcolor = color.white, size = size.small, tooltip = sigTip)
+if not na(cur) and not (buySignal or sellSignal)
+    cur.refresh()
+
+float pEntry = na(cur) ? na : cur.entry
+float pStop  = na(cur) ? na : cur.stop
+float pTp1   = na(cur) ? na : cur.tp1
+float pTp2   = na(cur) ? na : cur.tp2
+float pTp3   = na(cur) ? na : cur.tp3
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  PLOTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+color trendCol = trendUp ? bullCol : trendDn ? bearCol : neutCol
+pFast = plot(showEmas ? emaFast : na, "Fast EMA", color = color.new(trendCol, 0), linewidth = 2)
+pSlow = plot(showEmas ? emaSlow : na, "Slow EMA", color = color.new(neutCol, 0), linewidth = 2)
+plot(showEmas ? emaPb : na, "Pullback EMA", color = color.new(trendCol, 45), linewidth = 1)
+fill(pFast, pSlow, color = showCloud ? color.new(trendCol, 88) : na, title = "Trend cloud")
+
+color vwCol = #5b9cf6
+plot(showVwap and vwapOK ? vwapV : na, "VWAP", color = vwCol, linewidth = 2)
+plot(showBands and vwapOK ? vwapV + vwapSd : na, "VWAP +1σ", color = color.new(vwCol, 55))
+plot(showBands and vwapOK ? vwapV - vwapSd : na, "VWAP -1σ", color = color.new(vwCol, 55))
+plot(showBands and vwapOK ? vwapV + 2 * vwapSd : na, "VWAP +2σ", color = color.new(vwCol, 70))
+plot(showBands and vwapOK ? vwapV - 2 * vwapSd : na, "VWAP -2σ", color = color.new(vwCol, 70))
+
+bool  keyOn  = showKey and isIntraday
+color keyCol = color.new(neutCol, 20)
+plot(keyOn and pdh == pdh[1] ? pdh : na, "Previous day high", color = keyCol, style = plot.style_linebr)
+plot(keyOn and pdl == pdl[1] ? pdl : na, "Previous day low", color = keyCol, style = plot.style_linebr)
+plot(keyOn and pmh == pmh[1] ? pmh : na, "Pre-market high", color = color.new(#b39ddb, 20), style = plot.style_linebr)
+plot(keyOn and pml == pml[1] ? pml : na, "Pre-market low", color = color.new(#b39ddb, 20), style = plot.style_linebr)
+plot(keyOn and orDone and orh == orh[1] ? orh : na, "Opening range high", color = color.new(#ffb74d, 20), style = plot.style_linebr)
+plot(keyOn and orDone and orl == orl[1] ? orl : na, "Opening range low", color = color.new(#ffb74d, 20), style = plot.style_linebr)
+
+plot(showTrades ? pStop : na, "Active stop", color = bearCol, style = plot.style_steplinebr, linewidth = 2)
+
+plotshape(showLiq and evSwBull, "Sell-side liquidity swept", shape.xcross, location.belowbar, color.new(bullCol, 10), size = size.tiny)
+plotshape(showLiq and evSwBear, "Buy-side liquidity swept", shape.xcross, location.abovebar, color.new(bearCol, 10), size = size.tiny)
+
+barcolor(colorBars ? (trendUp and close > emaFast ? bullCol : trendDn and close < emaFast ? bearCol : neutCol) : na, title = "Trend bar colour")
+
+// data-window / alert-placeholder outputs
+plot(scoreL, "Long score", display = display.data_window)
+plot(scoreS, "Short score", display = display.data_window)
+plot(rvol, "Relative volume", display = display.data_window)
+plot(buySignal ? 1 : sellSignal ? -1 : 0, "Signal", display = display.data_window)
+plot(pEntry, "Trade entry", display = display.data_window)
+plot(pStop, "Trade stop", display = display.data_window)
+plot(pTp1, "Trade TP1", display = display.data_window)
+plot(pTp2, "Trade TP2", display = display.data_window)
+plot(pTp3, "Trade TP3", display = display.data_window)
+plot(stats.n, "Stats · trades", display = display.data_window)
+plot(stats.wins, "Stats · wins", display = display.data_window)
+plot(stats.sumR, "Stats · net R", display = display.data_window)
+plot(stats.tp1, "Stats · TP1 hits", display = display.data_window)
+plot(stats.tp2, "Stats · TP2 hits", display = display.data_window)
+plot(stats.tp3, "Stats · TP3 hits", display = display.data_window)
+plot(stats.grossL > 0 ? stats.grossW / stats.grossL : na, "Stats · profit factor", display = display.data_window)
+plot(trendUp ? 1 : trendDn ? -1 : 0, "Trend", display = display.data_window)
+plot(htf1Dir, "HTF-1 trend", display = display.data_window)
+plot(htf2Dir, "HTF-2 trend", display = display.data_window)
+plot(mktDir, "Market trend", display = display.data_window)
+plot(dayRvol, "Day relative volume", display = display.data_window)
+plot(na(cur) ? 0 : cur.dir, "Trade direction", display = display.data_window)
+plot(na(cur) ? na : cur.realR + cur.remain * cur.dir * (close - cur.entry) / cur.risk, "Trade open R", display = display.data_window)
+
+// day-level tags on the right edge
+var array<label> keyLbs = array.new<label>()
+f_keyLb(float p, string txt, color c) =>
+    if not na(p)
+        keyLbs.push(label.new(bar_index + 3, p, txt, style = label.style_none, textcolor = c, size = size.small))
+if barstate.islast and keyOn
+    for lb in keyLbs
+        lb.delete()
+    keyLbs.clear()
+    f_keyLb(pdh, "PDH", neutCol)
+    f_keyLb(pdl, "PDL", neutCol)
+    f_keyLb(pmh, "PMH", #b39ddb)
+    f_keyLb(pml, "PML", #b39ddb)
+    f_keyLb(orh, "ORH", #ffb74d)
+    f_keyLb(orl, "ORL", #ffb74d)
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  DASHBOARD
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+string dashAt = switch dashPos
+    "Top right" => position.top_right
+    "Middle right" => position.middle_right
+    "Bottom right" => position.bottom_right
+    "Top left" => position.top_left
+    "Middle left" => position.middle_left
+    "Bottom left" => position.bottom_left
+    "Top center" => position.top_center
+    => position.bottom_center
+bool   dDark = dashTheme == "Dark"
+color  dTxt  = dDark ? #d1d4dc : #131722
+color  dDim  = dDark ? #868993 : #5d606b
+color  dHead = dDark ? color.new(#d1d4dc, 86) : color.new(#131722, 90)
+string dSize = dashSize == "Tiny" ? size.tiny : dashSize == "Small" ? size.small : dashSize == "Normal" ? size.normal : size.large
+var table dash = table.new(dashAt, 2, 30, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
+
+f_row(int r, string k, string v, color vc) =>
+    table.cell(dash, 0, r, k, text_color = dDim, text_halign = text.align_left, text_size = dSize)
+    table.cell(dash, 1, r, v, text_color = vc, text_halign = text.align_right, text_size = dSize)
+
+f_head(int r, string txt) =>
+    table.cell(dash, 0, r, txt, text_color = dTxt, text_halign = text.align_left, text_size = dSize, bgcolor = dHead, text_formatting = text.format_bold)
+    table.merge_cells(dash, 0, r, 1, r)
+
+f_dirTxt(int d) => d == 1 ? "▲ BULLISH" : d == -1 ? "▼ BEARISH" : "— N/A"
+f_dirCol(int d) => d == 1 ? bullCol : d == -1 ? bearCol : neutCol
+
+if barstate.islast and showDash
+    int r = 0
+    f_head(r, "SCS · " + syminfo.ticker + " · " + f_tfName(timeframe.period))
+    r += 1
+    f_row(r, "TREND", f_dirTxt(trendUp ? 1 : trendDn ? -1 : 0), trendCol)
+    r += 1
+    if htf1Valid
+        f_row(r, "HTF " + f_tfName(htf1), f_dirTxt(htf1Dir), f_dirCol(htf1Dir))
+        r += 1
+    if htf2Valid
+        f_row(r, "HTF " + f_tfName(htf2), f_dirTxt(htf2Dir), f_dirCol(htf2Dir))
+        r += 1
+    if useMktCtx
+        f_row(r, "MARKET", f_dirTxt(mktDir), f_dirCol(mktDir))
+        r += 1
+        f_row(r, "REL. STRENGTH", na(rs) ? "—" : f_pc(rs), na(rs) ? neutCol : rs > 0 ? bullCol : bearCol)
+        r += 1
+    if hasVol
+        f_row(r, "VOLUME", na(rvol) ? "—" : str.tostring(rvol, "0.00") + "x " + (rvol >= volMult ? "HIGH" : "LOW"), na(rvol) ? neutCol : rvol >= volMult ? bullCol : #ffb74d)
+        r += 1
+        if not na(dayRvol)
+            f_row(r, "DAY VOLUME", str.tostring(dayRvol, "0.00") + "x normal", dayRvol >= 1.5 ? bullCol : dayRvol >= 1 ? dTxt : neutCol)
+            r += 1
+    f_row(r, "ADX", str.tostring(adx, "0") + (adx >= adxMin ? " STRONG" : " WEAK"), adx >= adxMin ? bullCol : neutCol)
+    r += 1
+    if vwapOK
+        f_row(r, "VWAP", (close > vwapV ? "ABOVE " : "BELOW ") + f_pc(100 * (close - vwapV) / vwapV), close > vwapV ? bullCol : bearCol)
+        r += 1
+    f_row(r, "RSI", str.tostring(rsi, "0"), rsi > 70 or rsi < 30 ? #ffb74d : dTxt)
+    r += 1
+    if isIntraday
+        string st = session.ispremarket ? "PRE-MARKET" : session.ispostmarket ? "AFTER-HOURS" : not sessionOK ? "NO-TRADE WINDOW" : "OPEN"
+        f_row(r, "SESSION", st, st == "OPEN" ? bullCol : #ffb74d)
+        r += 1
+    if not na(earnT) and earnT > timenow
+        float dte = (earnT - timenow) / 86400000.0
+        f_row(r, "EARNINGS", "in " + str.tostring(dte, "0") + "d" + (dte <= 3 ? " ⚠" : ""), dte <= 3 ? #ffb74d : dTxt)
+        r += 1
+    int   bias  = trendUp ? 1 : -1
+    float bScore = bias == 1 ? baseL : baseS
+    f_row(r, "SETUP QUALITY", (bias == 1 ? "LONG " : "SHORT ") + str.tostring(bScore, "0") + " · " + f_grade(bScore), bScore >= 70 ? f_dirCol(bias) : bScore >= 55 ? dTxt : neutCol)
+    r += 1
+    if na(cur)
+        f_row(r, "TRADE", "FLAT", neutCol)
+    else
+        float liveR = cur.realR + cur.remain * cur.dir * (close - cur.entry) / cur.risk
+        f_row(r, "TRADE", (cur.dir == 1 ? "LONG " : "SHORT ") + f_r(liveR) + (cur.hit2 ? " · TP2 ✓" : cur.hit1 ? " · TP1 ✓" : ""), liveR >= 0 ? bullCol : bearCol)
+    r += 1
+    float nRisk = math.abs(close - f_stop(bias))
+    f_row(r, "NEXT SIZE", str.tostring(f_qty(nRisk), "#") + unitTxt + " · risk " + str.tostring(acctSize * riskPct / 100, "#,##0"), dTxt)
+    r += 1
+    if isIntraday and (maxTradesDay > 0 or maxDayLossR > 0)
+        f_row(r, "TODAY", str.tostring(dayTrades) + " trades · " + f_r(dayR), dayOK ? dTxt : bearCol)
+        r += 1
+    if not chart.is_standard
+        f_row(r, "⚠ CHART", "synthetic prices", #ffb74d)
+        r += 1
+    if showStats
+        f_head(r, "RESULTS · " + str.tostring(stats.n) + " signals on this chart")
+        r += 1
+        if stats.n > 0
+            f_row(r, "WIN RATE", str.tostring(100.0 * stats.wins / stats.n, "0.0") + "%  (" + str.tostring(stats.wins) + "W / " + str.tostring(stats.n - stats.wins) + "L)", dTxt)
+            r += 1
+            f_row(r, "TP1 · TP2 · TP3", str.tostring(100.0 * stats.tp1 / stats.n, "0") + "% · " + str.tostring(100.0 * stats.tp2 / stats.n, "0") + "% · " + str.tostring(100.0 * stats.tp3 / stats.n, "0") + "%", dTxt)
+            r += 1
+            f_row(r, "NET · AVG", f_r(stats.sumR) + " · " + f_r(stats.sumR / stats.n), stats.sumR >= 0 ? bullCol : bearCol)
+            r += 1
+            f_row(r, "PROFIT FACTOR", stats.grossL > 0 ? str.tostring(stats.grossW / stats.grossL, "0.00") : "—", stats.grossL > 0 and stats.grossW / stats.grossL >= 1 ? bullCol : stats.grossL > 0 ? bearCol : dTxt)
+            r += 1
+            if showGrades
+                for g = 0 to 3
+                    int gn = stats.gN.get(g)
+                    if gn > 0
+                        float gAvg = stats.gR.get(g) / gn
+                        f_row(r, "GRADE " + (g == 0 ? "A+" : g == 1 ? "A" : g == 2 ? "B" : "C"), str.tostring(gn) + " · " + str.tostring(100.0 * stats.gW.get(g) / gn, "0") + "% · " + f_r(gAvg), gAvg >= 0 ? bullCol : bearCol)
+                        r += 1
+
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+//  ALERTS
+// ═══════════════════════════════════════════════════════════════════════════════════════════════
+bool trendFlipUp = ta.crossover(emaFast, emaSlow)
+bool trendFlipDn = ta.crossunder(emaFast, emaSlow)
+bool sigA        = (buySignal or sellSignal) and not na(cur) and cur.score >= 70
+
+alertcondition(buySignal, "SCS · BUY signal", 'SCS BUY {{ticker}} ({{interval}}) at {{close}} · stop {{plot("Trade stop")}} · TP1 {{plot("Trade TP1")}} · TP2 {{plot("Trade TP2")}} · TP3 {{plot("Trade TP3")}}')
+alertcondition(sellSignal, "SCS · SELL signal", 'SCS SELL {{ticker}} ({{interval}}) at {{close}} · stop {{plot("Trade stop")}} · TP1 {{plot("Trade TP1")}} · TP2 {{plot("Trade TP2")}} · TP3 {{plot("Trade TP3")}}')
+alertcondition(buySignal or sellSignal, "SCS · Any signal", 'SCS signal on {{ticker}} ({{interval}}) at {{close}} · stop {{plot("Trade stop")}} · TP1 {{plot("Trade TP1")}}')
+alertcondition(sigA, "SCS · A / A+ signal only", 'SCS high-grade signal on {{ticker}} ({{interval}}) at {{close}} · stop {{plot("Trade stop")}} · TP1 {{plot("Trade TP1")}}')
+alertcondition(evTp1, "SCS · TP1 hit", "SCS TP1 hit on {{ticker}} ({{interval}})")
+alertcondition(evTp2, "SCS · TP2 hit", "SCS TP2 hit on {{ticker}} ({{interval}})")
+alertcondition(evTp3, "SCS · TP3 hit", "SCS TP3 hit on {{ticker}} ({{interval}})")
+alertcondition(evStop, "SCS · Stop hit", "SCS stop hit on {{ticker}} ({{interval}}) at {{close}}")
+alertcondition(evClosed, "SCS · Trade closed", "SCS trade closed on {{ticker}} ({{interval}}) at {{close}}")
+alertcondition(evSwBull, "SCS · Bullish liquidity sweep", "SCS: lows swept and reclaimed on {{ticker}} ({{interval}})")
+alertcondition(evSwBear, "SCS · Bearish liquidity sweep", "SCS: highs swept and rejected on {{ticker}} ({{interval}})")
+alertcondition(trendFlipUp, "SCS · Trend turned bullish", "SCS: trend turned bullish on {{ticker}} ({{interval}})")
+alertcondition(trendFlipDn, "SCS · Trend turned bearish", "SCS: trend turned bearish on {{ticker}} ({{interval}})")
+
+// dynamic alerts with full trade details → alert condition "Any alert() function call"
+f_json(string action, Trade t) =>
+    '{"script":"SCS","ticker":"' + syminfo.ticker + '","timeframe":"' + timeframe.period + '","action":"' + action + '","grade":"' + t.grade + '","score":' + str.tostring(t.score, "0") + ',"setup":"' + t.setup + '","entry":' + f_px(t.entry) + ',"stop":' + f_px(t.stop) + ',"tp1":' + f_px(t.tp1) + ',"tp2":' + f_px(t.tp2) + ',"tp3":' + f_px(t.tp3) + ',"qty":' + str.tostring(t.qty, "#") + '}'
+
+if buySignal or sellSignal
+    string act = buySignal ? "buy" : "sell"
+    string msg = alertJson ? f_json(act, cur) : "SCS " + str.upper(act) + " " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ") · grade " + cur.grade + " (" + str.tostring(cur.score, "0") + ") · " + cur.setup + "\nEntry " + f_px(cur.entry) + " · SL " + f_px(cur.stop) + " · TP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? " · size " + str.tostring(cur.qty, "#") + unitTxt : "")
+    alert(msg, confirmClose ? alert.freq_once_per_bar_close : alert.freq_once_per_bar)
+if evTp1 or evTp2 or evTp3
+    string tpName = evTp3 ? "TP3" : evTp2 ? "TP2" : "TP1"
+    alert(alertJson ? '{"script":"SCS","ticker":"' + syminfo.ticker + '","action":"' + str.lower(tpName) + '"}' : "SCS " + tpName + " hit on " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ")", alert.freq_once_per_bar)
+if evClosed
+    alert(alertJson ? '{"script":"SCS","ticker":"' + syminfo.ticker + '","action":"close","detail":"' + closedMsg + '"}' : "SCS " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ") " + closedMsg, alert.freq_once_per_bar)
