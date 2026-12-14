@@ -43,6 +43,8 @@ bool   useVol     = input.bool(true, "Hard filter: signal bar needs high relativ
 string rvolMode   = input.string("Time-of-day (auto)", "Relative volume method", options = ["Time-of-day (auto)", "Simple average"], group = G_VOL, tooltip = "Time-of-day compares each bar with the same bar on previous sessions, which removes the open/close volume bias of intraday stock charts. It falls back to the simple average on daily+ charts or when there is not enough history.\nSimple average compares volume with its moving average.")
 int    volLen     = input.int(20, "Lookback / high-volume multiple", minval = 3, maxval = 60, group = G_VOL, inline = "v")
 float  volMult    = input.float(1.2, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "v", tooltip = "Lookback = sessions (time-of-day) or bars (simple average) used as the volume baseline.\nMultiple = how many times the baseline counts as high volume (1.2 = 20% above normal).")
+bool   useInPlay  = input.bool(false, "Hard filter: stock must be in play today (day volume ≥ ×)", group = G_VOL, inline = "ip")
+float  inPlayMin  = input.float(1.0, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "ip", tooltip = "Intraday charts only. Requires today's cumulative volume to be at least this multiple of normal for the time of day. Stocks trading on unusual volume tend to trend more cleanly.")
 
 string G_LVL = "④  VWAP & KEY LEVELS"
 string vwapAnchor = input.string("Auto", "VWAP anchor", options = ["Auto", "Session", "Week", "Month", "Quarter", "Year"], group = G_LVL, tooltip = "Auto = Session on intraday charts, Quarter on daily charts, Year on weekly charts.")
@@ -92,6 +94,7 @@ float  tp2Pct     = input.float(25, "", minval = 0, maxval = 100, step = 5, grou
 string trailMode  = input.string("Breakeven after TP1", "Stop management", options = ["Fixed stop", "Breakeven after TP1", "Stepped trail (BE, then TP1)"], group = G_RISK, tooltip = "Stepped trail: stop moves to entry after TP1, then to TP1 after TP2.")
 string oppMode    = input.string("Reverse", "Opposite signal during a trade", options = ["Reverse", "Ignore"], group = G_RISK)
 int    maxBarsIn  = input.int(0, "Time stop: max bars in a trade (0 = off)", minval = 0, group = G_RISK)
+int    slipTicks  = input.int(1, "Slippage per side (ticks) in the statistics", minval = 0, group = G_RISK, tooltip = "Keeps the on-chart results honest: entries, stop exits and market exits are assumed to fill this many ticks worse than the quoted price. Target exits are limit orders and fill at their price. 0 = frictionless.")
 
 string G_SIZE = "⑨  POSITION SIZING"
 float  acctSize   = input.float(25000, "Account size", minval = 1, group = G_SIZE)
@@ -101,6 +104,7 @@ float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, st
 string G_QUAL = "⑩  SIGNAL QUALITY"
 string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nC shows every signal that passes the hard filters.")
 int    cooldown   = input.int(3, "Cooldown after a signal (bars)", minval = 0, group = G_QUAL)
+float  maxExtAtr  = input.float(0, "Do not chase: max distance from the Pullback EMA in ATR (0 = off)", minval = 0, step = 0.5, group = G_QUAL, tooltip = "Skips signals when price is already stretched this far from the Pullback EMA.")
 bool   confirmClose = input.bool(true, "Confirm signals on bar close (non-repainting)", group = G_QUAL, tooltip = "On = a signal appears only once its bar has closed and never disappears.\nOff = signals can appear intrabar and vanish again before the close.")
 bool   earnBlock  = input.bool(false, "Block signals this many days before earnings", group = G_QUAL, inline = "earn")
 int    earnDays   = input.int(2, "", minval = 0, maxval = 30, group = G_QUAL, inline = "earn", tooltip = "Uses the date of the next scheduled earnings report, so it only affects current signals, not history.")
@@ -138,6 +142,8 @@ string dashSize    = input.string("Small", "", options = ["Tiny", "Small", "Norm
 string dashTheme   = input.string("Dark", "Theme", options = ["Dark", "Light"], group = G_DASH)
 bool   showStats   = input.bool(true, "Performance statistics", group = G_DASH)
 bool   showGrades  = input.bool(true, "Results by grade", group = G_DASH)
+bool   showEdge    = input.bool(false, "Edge report: results split by factor, setup and time of day", group = G_DASH, tooltip = "Shows the average result per trade when each confluence factor agreed with the trade and when it did not, plus results per setup and per time of day.\nA factor that is switched on as a hard filter has no trades against it. To measure a filter, turn it off and set Minimum grade to C.\nSmall samples are noise: read the trade counts in brackets.")
+string edgePos     = input.string("Bottom left", "Edge report position", options = ["Top right", "Middle right", "Bottom right", "Top left", "Middle left", "Bottom left", "Top center", "Bottom center"], group = G_DASH)
 
 string G_ALERT = "⑬  ALERTS"
 bool   alertJson   = input.bool(false, "Send alert() messages as JSON (for webhooks)", group = G_ALERT, tooltip = "Create an alert with the condition 'Any alert() function call' to receive every event with full trade details.\nNamed alert conditions (BUY, SELL, TP hits, stop, sweeps...) are also available in the alert dialog.")
@@ -161,6 +167,8 @@ float tp2R = math.max(tp2Rin, tp1R)
 float tp3R = math.max(tp3Rin, tp2R)
 float tp1Frac = tp1Pct / 100
 float tp2Frac = math.min(tp2Pct / 100, 1 - tp1Frac)
+float acctBase = acctSize
+f_slip(float px, int d) => px - d * slipTicks * syminfo.mintick
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  CORE SERIES
@@ -169,6 +177,7 @@ bool  isIntraday = timeframe.isintraday
 int   tfSec      = timeframe.in_seconds()
 bool  isEquity   = syminfo.type == "stock" or syminfo.type == "fund" or syminfo.type == "dr"
 bool  newDay     = timeframe.change("1D")
+int   minuteOfDay = hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)
 
 float emaFast = ta.ema(close, emaFastLen)
 float emaSlow = ta.ema(close, emaSlowLen)
@@ -232,7 +241,7 @@ cumVol := newDay ? nz(volume) : cumVol + nz(volume)
 float todAvg    = na
 float todCumAvg = na
 if todAvail
-    int slot = int(math.floor((hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)) / tfMin))
+    int slot = int(math.floor(minuteOfDay / tfMin))
     int base = math.min(slot, todSlots - 1) * todDays
     float sV = 0.0
     float sC = 0.0
@@ -610,10 +619,13 @@ f_score(int dir) =>
     if htf2Dir != 0
         a += 10
         e += htf2Dir == dir ? 10 : 0
-    // volume · 15
+    // volume · 15  (signal bar 10 + whole day 5)
     if hasVol and not na(rvol)
-        a += 15
-        e += rvol >= volMult * 2 ? 15 : rvol >= volMult ? 10 : rvol >= 1 ? 4 : 0
+        a += 10
+        e += rvol >= volMult * 2 ? 10 : rvol >= volMult ? 7 : rvol >= 1 ? 3 : 0
+    if not na(dayRvol)
+        a += 5
+        e += dayRvol >= 1.5 ? 5 : dayRvol >= 1 ? 3 : 0
     // vwap · 10
     if vwapOK
         a += 10
@@ -641,7 +653,7 @@ f_checklist(int dir) =>
     if htf2Valid
         s := s + f_mark(htf2Dir == dir) + "HTF " + f_tfName(htf2) + ": " + (htf2Dir == 1 ? "bullish" : htf2Dir == -1 ? "bearish" : "n/a") + "\n"
     if hasVol and not na(rvol)
-        s := s + f_mark(rvol >= volMult) + "Volume: " + str.tostring(rvol, "0.00") + "x " + (useTod ? "vs same time of day" : "vs average") + "\n"
+        s := s + f_mark(rvol >= volMult) + "Volume: " + str.tostring(rvol, "0.00") + "x " + (useTod ? "vs same time of day" : "vs average") + (na(dayRvol) ? "" : ", day " + str.tostring(dayRvol, "0.00") + "x") + "\n"
     if vwapOK
         s := s + f_mark(up ? close > vwapV : close < vwapV) + "VWAP: price " + (close > vwapV ? "above" : "below") + "\n"
     if mktDir != 0
@@ -652,6 +664,35 @@ f_checklist(int dir) =>
 
 float baseL = f_score(1)
 float baseS = f_score(-1)
+
+// Snapshot of every factor at entry: [agrees with the trade, data available]. Feeds the edge report.
+int F_COUNT = 12
+f_factors(int dir) =>
+    bool up = dir == 1
+    array<bool> on   = array.new<bool>(F_COUNT, false)
+    array<bool> have = array.new<bool>(F_COUNT, true)
+    on.set(0, htf1Dir == dir)
+    have.set(0, htf1Dir != 0)
+    on.set(1, htf2Dir == dir)
+    have.set(1, htf2Dir != 0)
+    on.set(2, not na(rvol) and rvol >= volMult)
+    have.set(2, not na(rvol))
+    on.set(3, not na(dayRvol) and dayRvol >= inPlayMin)
+    have.set(3, not na(dayRvol))
+    on.set(4, vwapOK and (up ? close > vwapV : close < vwapV))
+    have.set(4, vwapOK)
+    on.set(5, mktDir == dir)
+    have.set(5, mktDir != 0)
+    on.set(6, not na(rs) and (up ? rs > 0 : rs < 0))
+    have.set(6, mktDir != 0 and not na(rs))
+    on.set(7, adx >= adxMin)
+    on.set(8, up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25)
+    on.set(9, up ? strongBull : strongBear)
+    on.set(10, up ? fastRising : fastFalling)
+    on.set(11, math.abs(close - emaPb) <= (maxExtAtr > 0 ? maxExtAtr : 1.5) * atr)
+    [on, have]
+f_setupIdx(bool sw, bool bk, bool tl, bool vw) => sw ? 0 : bk ? 1 : tl ? 2 : vw ? 3 : 4
+int todIdx = not isIntraday ? -1 : minuteOfDay < 690 ? 0 : minuteOfDay < 840 ? 1 : 2
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  SETUPS → SIGNALS
@@ -693,8 +734,11 @@ f_setupName(bool sw, string swTag, bool bk, string bkTag, bool tl, bool vw, bool
 float scoreL = math.min(100, baseL + 5 * math.max(nL - 1, 0))
 float scoreS = math.min(100, baseS + 5 * math.max(nS - 1, 0))
 
-bool fltL = (not useHtf or not htf1Valid or htf1Dir == 1) and (not useHtf2 or not htf2Valid or htf2Dir == 1) and (not useVol or volOK) and (not useAdx or adx >= adxMin) and (not useMktFlt or mktDir >= 0) and (not useVwapFlt or not vwapOK or close > vwapV)
-bool fltS = (not useHtf or not htf1Valid or htf1Dir == -1) and (not useHtf2 or not htf2Valid or htf2Dir == -1) and (not useVol or volOK) and (not useAdx or adx >= adxMin) and (not useMktFlt or mktDir <= 0) and (not useVwapFlt or not vwapOK or close < vwapV)
+bool inPlayOK = not useInPlay or na(dayRvol) or dayRvol >= inPlayMin
+bool extOK    = maxExtAtr == 0 or math.abs(close - emaPb) <= maxExtAtr * atr
+bool fltAny   = (not useVol or volOK) and (not useAdx or adx >= adxMin) and inPlayOK and extOK
+bool fltL = fltAny and (not useHtf or not htf1Valid or htf1Dir == 1) and (not useHtf2 or not htf2Valid or htf2Dir == 1) and (not useMktFlt or mktDir >= 0) and (not useVwapFlt or not vwapOK or close > vwapV)
+bool fltS = fltAny and (not useHtf or not htf1Valid or htf1Dir == -1) and (not useHtf2 or not htf2Valid or htf2Dir == -1) and (not useMktFlt or mktDir <= 0) and (not useVwapFlt or not vwapOK or close < vwapV)
 
 var int   lastSigBar = na
 var int   dayTrades  = 0
@@ -720,6 +764,7 @@ type Trade
     int    dir
     int    bar0
     float  entry
+    float  fill
     float  stop0
     float  stop
     float  risk
@@ -737,6 +782,10 @@ type Trade
     float  realR   = 0.0
     string exitWhy = ""
     float  exitPx  = na
+    int    setupIdx = 4
+    int    todIdx   = -1
+    array<bool> fOn
+    array<bool> fHave
     box    bxP
     box    bxR
     line   ln1
@@ -759,14 +808,20 @@ type Stats
     array<int>   gN
     array<int>   gW
     array<float> gR
+    array<int>   fN
+    array<float> fR
+    array<int>   sN
+    array<float> sR
+    array<int>   tN
+    array<float> tR
 
 var Trade        cur   = na
 var array<Trade> hist  = array.new<Trade>()
-var Stats        stats = Stats.new(gN = array.new<int>(4, 0), gW = array.new<int>(4, 0), gR = array.new<float>(4, 0.0))
+var Stats        stats = Stats.new(gN = array.new<int>(4, 0), gW = array.new<int>(4, 0), gR = array.new<float>(4, 0.0), fN = array.new<int>(F_COUNT * 2, 0), fR = array.new<float>(F_COUNT * 2, 0.0), sN = array.new<int>(5, 0), sR = array.new<float>(5, 0.0), tN = array.new<int>(3, 0), tR = array.new<float>(3, 0.0))
 
 method book(Trade t, float frac, float px) =>
     float f = math.min(frac, t.remain)
-    t.realR += f * t.dir * (px - t.entry) / t.risk
+    t.realR += f * t.dir * (px - t.fill) / t.risk
     t.remain -= f
 
 method closeOut(Trade t, float px, string why) =>
@@ -790,6 +845,16 @@ method record(Stats s, Trade t) =>
     s.gN.set(g, s.gN.get(g) + 1)
     s.gW.set(g, s.gW.get(g) + (t.realR > 0 ? 1 : 0))
     s.gR.set(g, s.gR.get(g) + t.realR)
+    for i = 0 to F_COUNT - 1
+        if t.fHave.get(i)
+            int k = i * 2 + (t.fOn.get(i) ? 0 : 1)
+            s.fN.set(k, s.fN.get(k) + 1)
+            s.fR.set(k, s.fR.get(k) + t.realR)
+    s.sN.set(t.setupIdx, s.sN.get(t.setupIdx) + 1)
+    s.sR.set(t.setupIdx, s.sR.get(t.setupIdx) + t.realR)
+    if t.todIdx >= 0
+        s.tN.set(t.todIdx, s.tN.get(t.todIdx) + 1)
+        s.tR.set(t.todIdx, s.tR.get(t.todIdx) + t.realR)
 
 f_stop(int d) =>
     float aDist = atr * atrMult
@@ -802,8 +867,8 @@ f_stop(int d) =>
     math.round_to_mintick(close - d * dist)
 
 f_qty(float risk) =>
-    float byRisk = acctSize * riskPct / 100 / (risk * syminfo.pointvalue)
-    float byCap  = acctSize * maxPosPct / 100 / (close * syminfo.pointvalue)
+    float byRisk = acctBase * riskPct / 100 / (risk * syminfo.pointvalue)
+    float byCap  = acctBase * maxPosPct / 100 / (close * syminfo.pointvalue)
     math.floor(math.min(byRisk, byCap))
 
 string unitTxt = isEquity ? " sh" : " units"
@@ -811,10 +876,11 @@ string unitTxt = isEquity ? " sh" : " units"
 f_lbl(float y, string txt, color c) =>
     label.new(bar_index + projBars, y, txt, style = label.style_label_left, color = c, textcolor = color.white, size = size.small)
 
-f_open(int d, float sc, string su) =>
+f_open(int d, float sc, string su, int si) =>
     float st = f_stop(d)
     float rk = math.abs(close - st)
-    Trade t = Trade.new(dir = d, bar0 = bar_index, entry = close, stop0 = st, stop = st, risk = rk, tp1 = math.round_to_mintick(close + d * rk * tp1R), tp2 = math.round_to_mintick(close + d * rk * tp2R), tp3 = math.round_to_mintick(close + d * rk * tp3R), qty = f_qty(rk), score = sc, grade = f_grade(sc), setup = su)
+    [fo, fh] = f_factors(d)
+    Trade t = Trade.new(dir = d, bar0 = bar_index, entry = close, fill = close + d * slipTicks * syminfo.mintick, stop0 = st, stop = st, risk = rk, tp1 = math.round_to_mintick(close + d * rk * tp1R), tp2 = math.round_to_mintick(close + d * rk * tp2R), tp3 = math.round_to_mintick(close + d * rk * tp3R), qty = f_qty(rk), score = sc, grade = f_grade(sc), setup = su, setupIdx = si, todIdx = todIdx, fOn = fo, fHave = fh)
     if showTrades
         int x2 = bar_index + projBars
         t.bxP := box.new(bar_index, math.max(t.entry, t.tp3), x2, math.min(t.entry, t.tp3), border_color = color.new(bullCol, 55), bgcolor = color.new(bullCol, 86))
@@ -871,19 +937,21 @@ method freeze(Trade t) =>
 // ── manage the open trade ──────────────────────────────────────────────────────────────────────
 //  Conservative intrabar rule: if a bar touches both the stop and a target, the stop is assumed first.
 //  Gaps are filled at the open (worse for stops, better for targets), like a real stop / limit order.
+//  Entries, stop exits and market exits pay the slippage set in the inputs; target exits do not.
 bool evTp1    = false
 bool evTp2    = false
 bool evTp3    = false
 bool evStop   = false
 bool evClosed = false
 string closedMsg = ""
+string closedWhy = ""
 
 if not na(cur) and bar_index > cur.bar0
     int  d       = cur.dir
     bool stopHit = d == 1 ? low <= cur.stop : high >= cur.stop
     if stopHit
         string why = cur.stop == cur.stop0 ? "SL" : cur.stop == cur.entry ? "BE" : "TRAIL"
-        cur.closeOut(d == 1 ? math.min(open, cur.stop) : math.max(open, cur.stop), why)
+        cur.closeOut(f_slip(d == 1 ? math.min(open, cur.stop) : math.max(open, cur.stop), d), why)
         evStop := true
     if not stopHit and not cur.hit1 and (d == 1 ? high >= cur.tp1 : low <= cur.tp1)
         float px = d == 1 ? math.max(open, cur.tp1) : math.min(open, cur.tp1)
@@ -910,17 +978,18 @@ if not na(cur) and bar_index > cur.bar0
         float ns = trailMode == "Stepped trail (BE, then TP1)" and cur.hit2 ? cur.tp1 : cur.entry
         cur.stop := d == 1 ? math.max(cur.stop, ns) : math.min(cur.stop, ns)
     if cur.remain > 0 and eodNow
-        cur.closeOut(close, "EOD")
+        cur.closeOut(f_slip(close, d), "EOD")
     if cur.remain > 0 and maxBarsIn > 0 and bar_index - cur.bar0 >= maxBarsIn
-        cur.closeOut(close, "TIME")
+        cur.closeOut(f_slip(close, d), "TIME")
 
 if not na(cur)
     if cur.remain > 0 and oppMode == "Reverse" and (cur.dir == 1 ? sigS : sigL)
-        cur.closeOut(close, "REV")
+        cur.closeOut(f_slip(close, cur.dir), "REV")
     if cur.remain <= 0
         stats.record(cur)
         dayR += cur.realR
         evClosed := true
+        closedWhy := cur.exitWhy
         closedMsg := (cur.dir == 1 ? "LONG" : "SHORT") + " closed (" + cur.exitWhy + ") at " + f_px(cur.exitPx) + ", result " + f_r(cur.realR)
         cur.freeze()
         hist.push(cur)
@@ -937,7 +1006,7 @@ string sigTip   = ""
 if buySignal or sellSignal
     int d = buySignal ? 1 : -1
     sigSetup := buySignal ? f_setupName(swL, swBullTag, bkL, bkBullTag, tlL, vwL, pbL) : f_setupName(swS, swBearTag, bkS, bkBearTag, tlS, vwS, pbS)
-    cur := f_open(d, buySignal ? scoreL : scoreS, sigSetup)
+    cur := f_open(d, buySignal ? scoreL : scoreS, sigSetup, buySignal ? f_setupIdx(swL, bkL, tlL, vwL) : f_setupIdx(swS, bkS, tlS, vwS))
     lastSigBar := bar_index
     dayTrades += 1
     sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? "\nSize " + str.tostring(cur.qty, "#") + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + ")" : "") + "\n\n" + f_checklist(d)
@@ -1008,7 +1077,7 @@ plot(htf2Dir, "HTF-2 trend", display = display.data_window)
 plot(mktDir, "Market trend", display = display.data_window)
 plot(dayRvol, "Day relative volume", display = display.data_window)
 plot(na(cur) ? 0 : cur.dir, "Trade direction", display = display.data_window)
-plot(na(cur) ? na : cur.realR + cur.remain * cur.dir * (close - cur.entry) / cur.risk, "Trade open R", display = display.data_window)
+plot(na(cur) ? na : cur.realR + cur.remain * cur.dir * (close - cur.fill) / cur.risk, "Trade open R", display = display.data_window)
 
 // day-level tags on the right edge
 var array<label> keyLbs = array.new<label>()
@@ -1029,21 +1098,22 @@ if barstate.islast and keyOn
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  DASHBOARD
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
-string dashAt = switch dashPos
-    "Top right" => position.top_right
-    "Middle right" => position.middle_right
-    "Bottom right" => position.bottom_right
-    "Top left" => position.top_left
-    "Middle left" => position.middle_left
-    "Bottom left" => position.bottom_left
-    "Top center" => position.top_center
-    => position.bottom_center
+f_pos(string p) =>
+    switch p
+        "Top right" => position.top_right
+        "Middle right" => position.middle_right
+        "Bottom right" => position.bottom_right
+        "Top left" => position.top_left
+        "Middle left" => position.middle_left
+        "Bottom left" => position.bottom_left
+        "Top center" => position.top_center
+        => position.bottom_center
 bool   dDark = dashTheme == "Dark"
 color  dTxt  = dDark ? #d1d4dc : #131722
 color  dDim  = dDark ? #868993 : #5d606b
 color  dHead = dDark ? color.new(#d1d4dc, 86) : color.new(#131722, 90)
 string dSize = dashSize == "Tiny" ? size.tiny : dashSize == "Small" ? size.small : dashSize == "Normal" ? size.normal : size.large
-var table dash = table.new(dashAt, 2, 30, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
+var table dash = table.new(f_pos(dashPos), 2, 30, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
 
 f_row(int r, string k, string v, color vc) =>
     table.cell(dash, 0, r, k, text_color = dDim, text_halign = text.align_left, text_size = dSize)
@@ -1101,11 +1171,11 @@ if barstate.islast and showDash
     if na(cur)
         f_row(r, "TRADE", "FLAT", neutCol)
     else
-        float liveR = cur.realR + cur.remain * cur.dir * (close - cur.entry) / cur.risk
+        float liveR = cur.realR + cur.remain * cur.dir * (close - cur.fill) / cur.risk
         f_row(r, "TRADE", (cur.dir == 1 ? "LONG " : "SHORT ") + f_r(liveR) + (cur.hit2 ? " · TP2 ✓" : cur.hit1 ? " · TP1 ✓" : ""), liveR >= 0 ? bullCol : bearCol)
     r += 1
     float nRisk = math.abs(close - f_stop(bias))
-    f_row(r, "NEXT SIZE", str.tostring(f_qty(nRisk), "#") + unitTxt + " · risk " + str.tostring(acctSize * riskPct / 100, "#,##0"), dTxt)
+    f_row(r, "NEXT SIZE", str.tostring(f_qty(nRisk), "#") + unitTxt + " · risk " + str.tostring(acctBase * riskPct / 100, "#,##0"), dTxt)
     r += 1
     if isIntraday and (maxTradesDay > 0 or maxDayLossR > 0)
         f_row(r, "TODAY", str.tostring(dayTrades) + " trades · " + f_r(dayR), dayOK ? dTxt : bearCol)
@@ -1132,6 +1202,52 @@ if barstate.islast and showDash
                         float gAvg = stats.gR.get(g) / gn
                         f_row(r, "GRADE " + (g == 0 ? "A+" : g == 1 ? "A" : g == 2 ? "B" : "C"), str.tostring(gn) + " · " + str.tostring(100.0 * stats.gW.get(g) / gn, "0") + "% · " + f_r(gAvg), gAvg >= 0 ? bullCol : bearCol)
                         r += 1
+
+// ── edge report ────────────────────────────────────────────────────────────────────────────────
+var table edge = table.new(f_pos(edgePos), 3, 26, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
+
+f_edgeCell(int c, int r, float sumR, int n) =>
+    float avg = n > 0 ? sumR / n : na
+    table.cell(edge, c, r, n > 0 ? f_r(avg) + " (" + str.tostring(n) + ")" : "—", text_color = n == 0 ? dDim : avg >= 0 ? bullCol : bearCol, text_halign = text.align_right, text_size = dSize)
+
+f_edgeHead(int r, string a, string b, string c) =>
+    table.cell(edge, 0, r, a, text_color = dTxt, text_halign = text.align_left, text_size = dSize, bgcolor = dHead, text_formatting = text.format_bold)
+    table.cell(edge, 1, r, b, text_color = dTxt, text_halign = text.align_right, text_size = dSize, bgcolor = dHead, text_formatting = text.format_bold)
+    table.cell(edge, 2, r, c, text_color = dTxt, text_halign = text.align_right, text_size = dSize, bgcolor = dHead, text_formatting = text.format_bold)
+
+f_edgeName(int r, string txt) =>
+    table.cell(edge, 0, r, txt, text_color = dDim, text_halign = text.align_left, text_size = dSize)
+
+if barstate.islast and showEdge
+    array<string> fNames = array.from("HTF " + f_tfName(htf1) + " trend agrees", "HTF " + f_tfName(htf2) + " trend agrees", "High bar volume", "Stock in play today", "Right side of VWAP", "Market agrees", "Relative strength agrees", "Strong trend (ADX)", "RSI in trend zone", "Strong signal candle", "Fast EMA slope agrees", "Not stretched from EMA")
+    array<string> sNames = array.from("Liquidity sweep", "Level breakout", "Trendline break", "VWAP reclaim", "Trend pullback")
+    array<string> tNames = array.from("Morning (to 11:30)", "Midday (11:30-14:00)", "Afternoon (from 14:00)")
+    int r = 0
+    f_edgeHead(r, "EDGE REPORT · avg R (trades)", "✔ WITH", "✖ AGAINST")
+    r += 1
+    for i = 0 to F_COUNT - 1
+        if stats.fN.get(i * 2) + stats.fN.get(i * 2 + 1) > 0
+            f_edgeName(r, fNames.get(i))
+            f_edgeCell(1, r, stats.fR.get(i * 2), stats.fN.get(i * 2))
+            f_edgeCell(2, r, stats.fR.get(i * 2 + 1), stats.fN.get(i * 2 + 1))
+            r += 1
+    f_edgeHead(r, "BY SETUP", "AVG R", "NET R")
+    r += 1
+    for i = 0 to 4
+        if stats.sN.get(i) > 0
+            f_edgeName(r, sNames.get(i))
+            f_edgeCell(1, r, stats.sR.get(i), stats.sN.get(i))
+            table.cell(edge, 2, r, f_r(stats.sR.get(i)), text_color = stats.sR.get(i) >= 0 ? bullCol : bearCol, text_halign = text.align_right, text_size = dSize)
+            r += 1
+    if isIntraday
+        f_edgeHead(r, "BY TIME OF DAY", "AVG R", "NET R")
+        r += 1
+        for i = 0 to 2
+            if stats.tN.get(i) > 0
+                f_edgeName(r, tNames.get(i))
+                f_edgeCell(1, r, stats.tR.get(i), stats.tN.get(i))
+                table.cell(edge, 2, r, f_r(stats.tR.get(i)), text_color = stats.tR.get(i) >= 0 ? bullCol : bearCol, text_halign = text.align_right, text_size = dSize)
+                r += 1
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  ALERTS
