@@ -49,6 +49,9 @@ if not na(cur)
         strategy.exit(eid + " TP2", eid, qty_percent = 100 * tp2Frac, limit = cur.tp2, stop = cur.stop, comment_profit = "TP2", comment_loss = "Stop")
     if tp1Frac + tp2Frac < 1
         strategy.exit(eid + " TP3", eid, limit = cur.tp3, stop = cur.stop, comment_profit = "TP3", comment_loss = "Stop")
+// Safety net: the engine is flat but the broker emulator still holds a position → close it.
+if na(cur) and not evClosed and strategy.position_size != 0
+    strategy.close_all(comment = "SYNC")
 '''
 
 

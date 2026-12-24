@@ -101,10 +101,10 @@ int    slipTicks  = input.int(1, "Slippage per side (ticks) in the statistics", 
 string G_SIZE = "⑨  POSITION SIZING"
 string sizeMode   = input.string("Equity (compounding)", "Size positions from", options = ["Equity (compounding)", "Initial capital (fixed)"], group = G_SIZE, tooltip = "Equity = risk a percentage of the current account value, so results compound.\nInitial capital = risk the same cash amount on every trade, which makes results easy to read in R.")
 float  riskPct    = input.float(1.0, "Risk per trade %", minval = 0.01, step = 0.1, group = G_SIZE, tooltip = "Shares = (account × risk %) ÷ (entry − stop).")
-float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, step = 5, group = G_SIZE, tooltip = "Caps the position value. Raise above 100 if you trade on margin.")
+float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, step = 5, group = G_SIZE, tooltip = "Caps the position value. Raise above 100 if you trade on margin.\nIntraday stops are often so tight that the full risk would need a position larger than the account. The cap then shrinks the position: the dashboard and the signal tooltip show the cash actually at risk and the note 'capped'.")
 
 string G_QUAL = "⑩  SIGNAL QUALITY"
-string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nMarket direction, time of day and the signal candle carry the most weight because they mattered most in testing.\nC shows every signal that passes the hard filters.")
+string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nMarket direction, time of day and the signal candle carry the most weight because they mattered most in testing.\nC shows every signal that passes the hard filters. With the default entry window and benchmark filter every signal already has the two heaviest factors, so grades start at B.")
 int    cooldown   = input.int(3, "Cooldown after a signal (bars)", minval = 0, group = G_QUAL)
 float  maxExtAtr  = input.float(0, "Do not chase: max distance from the Pullback EMA in ATR (0 = off)", minval = 0, step = 0.5, group = G_QUAL, tooltip = "Skips signals when price is already stretched this far from the Pullback EMA.")
 bool   confirmClose = input.bool(true, "Confirm signals on bar close (non-repainting)", group = G_QUAL, tooltip = "On = a signal appears only once its bar has closed and never disappears.\nOff = signals can appear intrabar and vanish again before the close.")
@@ -875,10 +875,15 @@ f_stop(int d) =>
     dist := math.max(nz(dist, aDist), syminfo.mintick * 2)
     math.round_to_mintick(close - d * dist)
 
+// Size = the risk budget ÷ the stop distance, capped by the max position value and rounded down to the
+// smallest tradable amount (1 share for stocks).
 f_qty(float risk) =>
     float byRisk = acctBase * riskPct / 100 / (risk * syminfo.pointvalue)
     float byCap  = acctBase * maxPosPct / 100 / (close * syminfo.pointvalue)
-    math.floor(math.min(byRisk, byCap))
+    float step   = nz(syminfo.mincontract) > 0 ? syminfo.mincontract : 1.0
+    math.floor(math.min(byRisk, byCap) / step) * step
+f_qtyTxt(float q) => str.tostring(q, "0.######")
+f_capped(float risk) => maxPosPct * risk < riskPct * close
 
 string unitTxt = isEquity ? " sh" : " units"
 
@@ -896,7 +901,7 @@ f_open(int d, float sc, string su, int si) =>
         t.bxR := box.new(bar_index, math.max(t.entry, t.stop0), x2, math.min(t.entry, t.stop0), border_color = color.new(bearCol, 55), bgcolor = color.new(bearCol, 86))
         t.ln1 := line.new(bar_index, t.tp1, x2, t.tp1, color = color.new(bullCol, 30), style = line.style_dotted)
         t.ln2 := line.new(bar_index, t.tp2, x2, t.tp2, color = color.new(bullCol, 30), style = line.style_dotted)
-        t.lbE := f_lbl(t.entry, "ENTRY " + f_px(t.entry) + " · " + t.grade + (t.qty > 0 ? " · " + str.tostring(t.qty, "#") + unitTxt : ""), color.new(neutCol, 10))
+        t.lbE := f_lbl(t.entry, "ENTRY " + f_px(t.entry) + " · " + t.grade + (t.qty > 0 ? " · " + f_qtyTxt(t.qty) + unitTxt : ""), color.new(neutCol, 10))
         t.lbS := f_lbl(t.stop, "SL " + f_px(t.stop), color.new(bearCol, 10))
         t.lb1 := f_lbl(t.tp1, "TP1 " + f_px(t.tp1), color.new(bullCol, 35))
         t.lb2 := f_lbl(t.tp2, "TP2 " + f_px(t.tp2), color.new(bullCol, 35))
@@ -954,6 +959,11 @@ bool evStop   = false
 bool evClosed = false
 string closedMsg = ""
 string closedWhy = ""
+float  closedPx   = na
+float  closedR    = na
+float  tpEvPx     = na   // fill price of the highest target reached on this bar
+float  tpEvClosed = na   // share of the position closed so far, in percent
+float  movedStop  = na   // new stop level when the stop was moved on this bar
 
 if not na(cur) and bar_index > cur.bar0
     int  d       = cur.dir
@@ -966,6 +976,7 @@ if not na(cur) and bar_index > cur.bar0
         float px = d == 1 ? math.max(open, cur.tp1) : math.min(open, cur.tp1)
         cur.hit1 := true
         evTp1 := true
+        tpEvPx := px
         if tp1Frac >= cur.remain
             cur.closeOut(px, "TP1")
         if cur.remain > 0
@@ -974,18 +985,26 @@ if not na(cur) and bar_index > cur.bar0
         float px = d == 1 ? math.max(open, cur.tp2) : math.min(open, cur.tp2)
         cur.hit2 := true
         evTp2 := true
+        tpEvPx := px
         if tp2Frac >= cur.remain
             cur.closeOut(px, "TP2")
         if cur.remain > 0
             cur.book(tp2Frac, px)
     if not stopHit and cur.hit2 and not cur.hit3 and cur.remain > 0 and (d == 1 ? high >= cur.tp3 : low <= cur.tp3)
+        float px = d == 1 ? math.max(open, cur.tp3) : math.min(open, cur.tp3)
         cur.hit3 := true
         evTp3 := true
-        cur.closeOut(d == 1 ? math.max(open, cur.tp3) : math.min(open, cur.tp3), "TP3")
+        tpEvPx := px
+        cur.closeOut(px, "TP3")
+    if evTp1 or evTp2 or evTp3
+        tpEvClosed := 100 * (1 - cur.remain)
     // stop adjustments take effect from the next bar
     if cur.remain > 0 and cur.hit1 and trailMode != "Fixed stop"
-        float ns = trailMode == "Stepped trail (BE, then TP1)" and cur.hit2 ? cur.tp1 : cur.entry
-        cur.stop := d == 1 ? math.max(cur.stop, ns) : math.min(cur.stop, ns)
+        float ns  = trailMode == "Stepped trail (BE, then TP1)" and cur.hit2 ? cur.tp1 : cur.entry
+        float adj = d == 1 ? math.max(cur.stop, ns) : math.min(cur.stop, ns)
+        if adj != cur.stop
+            cur.stop := adj
+            movedStop := adj
     if cur.remain > 0 and eodNow
         cur.closeOut(f_slip(close, d), "EOD")
     if cur.remain > 0 and maxBarsIn > 0 and bar_index - cur.bar0 >= maxBarsIn
@@ -999,6 +1018,8 @@ if not na(cur)
         dayR += cur.realR
         evClosed := true
         closedWhy := cur.exitWhy
+        closedPx := cur.exitPx
+        closedR := cur.realR
         closedMsg := (cur.dir == 1 ? "LONG" : "SHORT") + " closed (" + cur.exitWhy + ") at " + f_px(cur.exitPx) + ", result " + f_r(cur.realR)
         cur.freeze()
         hist.push(cur)
@@ -1006,6 +1027,7 @@ if not na(cur)
             Trade old = hist.shift()
             old.wipe()
         cur := na
+bool evStopMove = not na(movedStop) and not evClosed
 
 // ── open a new trade ───────────────────────────────────────────────────────────────────────────
 bool buySignal  = sigL and na(cur)
@@ -1018,7 +1040,7 @@ if buySignal or sellSignal
     cur := f_open(d, buySignal ? scoreL : scoreS, sigSetup, buySignal ? f_setupIdx(swL, bkL, tlL, vwL) : f_setupIdx(swS, bkS, tlS, vwS))
     lastSigBar := bar_index
     dayTrades += 1
-    sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? "\nSize " + str.tostring(cur.qty, "#") + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + ")" : "") + "\n\n" + f_checklist(d)
+    sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? "\nSize " + f_qtyTxt(cur.qty) + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + (f_capped(cur.risk) ? ", capped by the max position size" : "") + ")" : "") + "\n\n" + f_checklist(d)
     if showSignals
         color gc = color.new(buySignal ? bullCol : bearCol, cur.grade == "A+" ? 0 : cur.grade == "A" ? 15 : cur.grade == "B" ? 35 : 55)
         label.new(bar_index, na, (buySignal ? "BUY " : "SELL ") + cur.grade, yloc = buySignal ? yloc.belowbar : yloc.abovebar, style = buySignal ? label.style_label_up : label.style_label_down, color = gc, textcolor = color.white, size = size.small, tooltip = sigTip)
@@ -1184,7 +1206,8 @@ if barstate.islast and showDash
         f_row(r, "TRADE", (cur.dir == 1 ? "LONG " : "SHORT ") + f_r(liveR) + (cur.hit2 ? " · TP2 ✓" : cur.hit1 ? " · TP1 ✓" : ""), liveR >= 0 ? bullCol : bearCol)
     r += 1
     float nRisk = math.abs(close - f_stop(bias))
-    f_row(r, "NEXT SIZE", str.tostring(f_qty(nRisk), "#") + unitTxt + " · risk " + str.tostring(acctBase * riskPct / 100, "#,##0"), dTxt)
+    float nQty  = f_qty(nRisk)
+    f_row(r, "NEXT SIZE", f_qtyTxt(nQty) + unitTxt + " · risk " + str.tostring(nQty * nRisk * syminfo.pointvalue, "#,##0") + (f_capped(nRisk) ? " · capped" : ""), dTxt)
     r += 1
     if isIntraday and (maxTradesDay > 0 or maxDayLossR > 0)
         f_row(r, "TODAY", str.tostring(dayTrades) + " trades · " + f_r(dayR), dayOK ? dTxt : bearCol)
@@ -1264,18 +1287,23 @@ if barstate.islast and showEdge
 
 
 // dynamic alerts with full trade details → alert condition "Any alert() function call"
+// Order on one bar: target fills, stop move, trade closed, new signal. A reversal therefore reads close → entry.
+f_jHead(string action) => '{"script":"SCS","ticker":"' + syminfo.ticker + '","timeframe":"' + timeframe.period + '","action":"' + action + '"'
 f_json(string action, Trade t) =>
-    '{"script":"SCS","ticker":"' + syminfo.ticker + '","timeframe":"' + timeframe.period + '","action":"' + action + '","grade":"' + t.grade + '","score":' + str.tostring(t.score, "0") + ',"setup":"' + t.setup + '","entry":' + f_px(t.entry) + ',"stop":' + f_px(t.stop) + ',"tp1":' + f_px(t.tp1) + ',"tp2":' + f_px(t.tp2) + ',"tp3":' + f_px(t.tp3) + ',"qty":' + str.tostring(t.qty, "#") + '}'
+    f_jHead(action) + ',"grade":"' + t.grade + '","score":' + str.tostring(t.score, "0") + ',"setup":"' + t.setup + '","entry":' + f_px(t.entry) + ',"stop":' + f_px(t.stop) + ',"tp1":' + f_px(t.tp1) + ',"tp2":' + f_px(t.tp2) + ',"tp3":' + f_px(t.tp3) + ',"qty":' + f_qtyTxt(t.qty) + '}'
+string alertWhere = syminfo.ticker + " (" + f_tfName(timeframe.period) + ")"
 
-if buySignal or sellSignal
-    string act = buySignal ? "buy" : "sell"
-    string msg = alertJson ? f_json(act, cur) : "SCS " + str.upper(act) + " " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ") · grade " + cur.grade + " (" + str.tostring(cur.score, "0") + ") · " + cur.setup + "\nEntry " + f_px(cur.entry) + " · SL " + f_px(cur.stop) + " · TP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? " · size " + str.tostring(cur.qty, "#") + unitTxt : "")
-    alert(msg, confirmClose ? alert.freq_once_per_bar_close : alert.freq_once_per_bar)
 if evTp1 or evTp2 or evTp3
     string tpName = evTp3 ? "TP3" : evTp2 ? "TP2" : "TP1"
-    alert(alertJson ? '{"script":"SCS","ticker":"' + syminfo.ticker + '","action":"' + str.lower(tpName) + '"}' : "SCS " + tpName + " hit on " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ")", alert.freq_once_per_bar)
+    alert(alertJson ? f_jHead(str.lower(tpName)) + ',"price":' + f_px(tpEvPx) + ',"closed_pct":' + str.tostring(tpEvClosed, "0") + '}' : "SCS " + tpName + " hit on " + alertWhere + " at " + f_px(tpEvPx), alert.freq_once_per_bar)
+if evStopMove
+    alert(alertJson ? f_jHead("move_stop") + ',"stop":' + f_px(movedStop) + '}' : "SCS " + alertWhere + " stop moved to " + f_px(movedStop), alert.freq_once_per_bar)
 if evClosed
-    alert(alertJson ? '{"script":"SCS","ticker":"' + syminfo.ticker + '","action":"close","detail":"' + closedMsg + '"}' : "SCS " + syminfo.ticker + " (" + f_tfName(timeframe.period) + ") " + closedMsg, alert.freq_once_per_bar)
+    alert(alertJson ? f_jHead("close") + ',"reason":"' + closedWhy + '","price":' + f_px(closedPx) + ',"result_r":' + str.tostring(closedR, "0.00") + '}' : "SCS " + alertWhere + " " + closedMsg, alert.freq_once_per_bar)
+if buySignal or sellSignal
+    string act = buySignal ? "buy" : "sell"
+    string msg = alertJson ? f_json(act, cur) : "SCS " + str.upper(act) + " " + alertWhere + " · grade " + cur.grade + " (" + str.tostring(cur.score, "0") + ") · " + cur.setup + "\nEntry " + f_px(cur.entry) + " · SL " + f_px(cur.stop) + " · TP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? " · size " + f_qtyTxt(cur.qty) + unitTxt : "")
+    alert(msg, confirmClose ? alert.freq_once_per_bar_close : alert.freq_once_per_bar)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  STRATEGY ORDERS
@@ -1296,3 +1324,6 @@ if not na(cur)
         strategy.exit(eid + " TP2", eid, qty_percent = 100 * tp2Frac, limit = cur.tp2, stop = cur.stop, comment_profit = "TP2", comment_loss = "Stop")
     if tp1Frac + tp2Frac < 1
         strategy.exit(eid + " TP3", eid, limit = cur.tp3, stop = cur.stop, comment_profit = "TP3", comment_loss = "Stop")
+// Safety net: the engine is flat but the broker emulator still holds a position → close it.
+if na(cur) and not evClosed and strategy.position_size != 0
+    strategy.close_all(comment = "SYNC")
