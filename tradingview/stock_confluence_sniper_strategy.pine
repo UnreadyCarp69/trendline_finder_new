@@ -1115,7 +1115,7 @@ var array<label> keyLbs = array.new<label>()
 f_keyLb(float p, string txt, color c) =>
     if not na(p)
         keyLbs.push(label.new(bar_index + 3, p, txt, style = label.style_none, textcolor = c, size = size.small))
-if barstate.islast and keyOn
+if (barstate.islast or barstate.islastconfirmedhistory) and keyOn
     for lb in keyLbs
         lb.delete()
     keyLbs.clear()
@@ -1157,7 +1157,7 @@ f_head(int r, string txt) =>
 f_dirTxt(int d) => d == 1 ? "▲ BULLISH" : d == -1 ? "▼ BEARISH" : "— N/A"
 f_dirCol(int d) => d == 1 ? bullCol : d == -1 ? bearCol : neutCol
 
-if barstate.islast and showDash
+if (barstate.islast or barstate.islastconfirmedhistory) and showDash
     int r = 0
     f_head(r, "SCS · " + syminfo.ticker + " · " + f_tfName(timeframe.period))
     r += 1
@@ -1250,7 +1250,7 @@ f_edgeHead(int r, string a, string b, string c) =>
 f_edgeName(int r, string txt) =>
     table.cell(edge, 0, r, txt, text_color = dDim, text_halign = text.align_left, text_size = dSize)
 
-if barstate.islast and showEdge
+if (barstate.islast or barstate.islastconfirmedhistory) and showEdge
     array<string> fNames = array.from("HTF " + f_tfName(htf1) + " trend agrees", "HTF " + f_tfName(htf2) + " trend agrees", "High bar volume", "Stock in play today", "Right side of VWAP", "Market agrees", "Relative strength agrees", "Strong trend (ADX)", "RSI in trend zone", "Strong signal candle", "Fast EMA slope agrees", "Not stretched from EMA")
     array<string> sNames = array.from("Liquidity sweep", "Level breakout", "Trendline break", "VWAP reclaim", "Trend pullback")
     array<string> tNames = array.from("Morning (to 11:30)", "Midday (11:30-14:00)", "Afternoon (from 14:00)")

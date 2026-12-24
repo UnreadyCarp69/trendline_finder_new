@@ -89,6 +89,12 @@ def build(source: str) -> str:
         "\\nNamed alert conditions (BUY, SELL, TP hits, stop, sweeps...) are also available in the alert dialog.",
         "\\nOrder-fill alerts are available in the alert dialog as well.",
     )
+    # A strategy only runs on closed bars, so the live bar never satisfies barstate.islast until it
+    # closes. Draw the tables on the last closed historical bar as well, or they stay empty on load.
+    last_bar = "if barstate.islast and "
+    if text.count(last_bar) != 3:
+        raise SystemExit(f"expected 3 last-bar blocks, found {text.count(last_bar)}")
+    text = text.replace(last_bar, "if (barstate.islast or barstate.islastconfirmedhistory) and ")
     for needle in ("indicator(", "alertcondition(", "acctSize"):
         if needle in text:
             raise SystemExit(f"leftover indicator-only code: {needle}")

@@ -14,3 +14,11 @@ Finds trendlines by joining stock prices' local extrema. Pulls coin data from ga
 
 ## XRP_USDT
 ![XRP_USDT](https://user-images.githubusercontent.com/74061616/165460110-c69b1141-62de-4008-8b34-7aa26813fa41.png)
+
+# TradingView indicator for stocks
+
+The [`tradingview/`](tradingview/README.md) folder holds **Stock Confluence Sniper**, a Pine Script v6
+indicator and backtest strategy for stocks and ETFs: five entry setups (including a trendline break in
+the spirit of this project), a graded confluence score, stops, targets and position sizing, and on-chart
+statistics for every signal. See [`tradingview/README.md`](tradingview/README.md) for how to install it
+and what testing showed.
