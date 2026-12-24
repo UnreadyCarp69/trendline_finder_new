@@ -4,8 +4,8 @@
 //  Multi-setup, confluence-scored, non-repainting signal and risk engine for stocks and ETFs.
 //
 //   • 5 entry setups   trend pullback · liquidity sweep · level breakout · VWAP reclaim · trendline break
-//   • 10-factor score  every signal is graded A+ / A / B / C, weighted by what testing showed matters most
-//   • Stock context    time-of-day relative volume, market trend + relative strength, session rules, earnings
+//   • Confluence score every signal is graded A+ / A / B / C by how many conditions agree with the trade
+//   • Stock context    today's direction, time-of-day relative volume, market trend, session rules, earnings
 //   • Risk engine      ATR / structure / hybrid stops, 3 targets, scale-outs, breakeven + trailing, sizing
 //   • Honest stats     every signal is tracked to its outcome and summarised on the dashboard
 //
@@ -67,13 +67,13 @@ int    htfSlowLen = input.int(200, "", minval = 3, group = G_HTF, inline = "hema
 string G_MKT = "⑥  MARKET CONTEXT"
 bool   useMktCtx  = input.bool(true, "Score with market trend + relative strength", group = G_MKT)
 string mktSym     = input.symbol("AMEX:SPY", "Benchmark", group = G_MKT, tooltip = "Usually SPY or QQQ. Use the index or sector ETF your stock follows.")
-bool   useMktFlt  = input.bool(true, "Hard filter: trade only with the benchmark trend", group = G_MKT, tooltip = "On by default: trades against the benchmark's trend were clearly weaker in testing. The benchmark trend uses the same Fast / Slow EMAs on the chart timeframe.")
+bool   useMktFlt  = input.bool(false, "Hard filter: trade only with the benchmark trend", group = G_MKT, tooltip = "Off by default: in a five-year test on six large caps, trades with and against the benchmark's EMA trend performed the same. The benchmark trend uses the same Fast / Slow EMAs on the chart timeframe.")
 int    rsLen      = input.int(20, "Relative strength lookback (bars)", minval = 2, group = G_MKT)
 
 string G_SESS = "⑦  SESSION & DAILY LIMITS  (intraday charts)"
 bool   rthOnly    = input.bool(true, "Signals in regular trading hours only", group = G_SESS)
 bool   useWin     = input.bool(true, "Entry window", group = G_SESS, inline = "win")
-string winSess    = input.session("0935-1130", "", group = G_SESS, inline = "win", tooltip = "Exchange time. Only bars that OPEN inside this window can signal. The default covers the morning only: in testing, entries later in the day were clearly weaker. Set 0935-1545 to trade all day. Applied to stocks and ETFs only.")
+string winSess    = input.session("1000-1530", "", group = G_SESS, inline = "win", tooltip = "Exchange time. Only bars that OPEN inside this window can signal. The default skips the first 30 minutes after the open, the only part of the day that lost on all six stocks in a five-year test, and stops new entries 30 minutes before the close. Set 0930-1600 to trade all day. Applied to stocks and ETFs only.")
 bool   useLunch   = input.bool(false, "Skip lunch", group = G_SESS, inline = "lunch")
 string lunchSess  = input.session("1200-1300", "", group = G_SESS, inline = "lunch", tooltip = "Exchange time. Midday volume is thin and breakouts fail more often.")
 string eodMode    = input.string("Auto", "Close open trade at the session close", options = ["Auto", "On", "Off"], group = G_SESS, tooltip = "Auto = on for charts below 1 hour (day trading), off above (swing trading). Stocks and ETFs only.")
@@ -90,10 +90,11 @@ float  hybMin     = input.float(0.8, "Hybrid stop: min / max (ATR)", minval = 0.
 float  hybMax     = input.float(2.5, "", minval = 0.2, step = 0.1, group = G_RISK, inline = "hy")
 float  tp1Rin     = input.float(1.0, "TP1 / TP2 / TP3 (R)", minval = 0.1, step = 0.25, group = G_RISK, inline = "tp")
 float  tp2Rin     = input.float(2.0, "", minval = 0.2, step = 0.25, group = G_RISK, inline = "tp")
-float  tp3Rin     = input.float(3.0, "", minval = 0.3, step = 0.25, group = G_RISK, inline = "tp", tooltip = "Targets as multiples of the initial risk (R). 1R = the distance from entry to stop.")
+float  tp3Rin     = input.float(3.0, "", minval = 0, step = 0.25, group = G_RISK, inline = "tp", tooltip = "Targets as multiples of the initial risk (R). 1R = the distance from entry to stop.\nSet TP3 to 0 for a runner: the last part of the position has no target and stays open until the stop or the session close takes it out.")
 float  tp1Pct     = input.float(50, "Scale out at TP1 / TP2 (%)", minval = 0, maxval = 100, step = 5, group = G_RISK, inline = "so")
 float  tp2Pct     = input.float(25, "", minval = 0, maxval = 100, step = 5, group = G_RISK, inline = "so", tooltip = "Share of the position closed at TP1 and TP2. Whatever is left runs to TP3 or the stop. Drives the R statistics.")
-string trailMode  = input.string("Breakeven after TP1", "Stop management", options = ["Fixed stop", "Breakeven after TP1", "Stepped trail (BE, then TP1)"], group = G_RISK, tooltip = "Stepped trail: stop moves to entry after TP1, then to TP1 after TP2.")
+string TRAIL_1R   = "Trail 1R behind price (after TP1)"
+string trailMode  = input.string("Breakeven after TP1", "Stop management", options = ["Fixed stop", "Breakeven after TP1", "Stepped trail (BE, then TP1)", TRAIL_1R], group = G_RISK, tooltip = "Stepped trail: stop moves to entry after TP1, then to TP1 after TP2.\nTrail 1R behind price: after TP1 the stop follows the best price of the trade at a distance of 1R and never drops below the entry. Pairs well with a runner (TP3 = 0).")
 string oppMode    = input.string("Reverse", "Opposite signal during a trade", options = ["Reverse", "Ignore"], group = G_RISK)
 int    maxBarsIn  = input.int(0, "Time stop: max bars in a trade (0 = off)", minval = 0, group = G_RISK)
 int    slipTicks  = input.int(1, "Slippage per side (ticks) in the statistics", minval = 0, group = G_RISK, tooltip = "Keeps the on-chart results honest: entries, stop exits and market exits are assumed to fill this many ticks worse than the quoted price. Target exits are limit orders and fill at their price. 0 = frictionless.")
@@ -104,7 +105,7 @@ float  riskPct    = input.float(1.0, "Risk per trade %", minval = 0.01, step = 0
 float  maxPosPct  = input.float(100, "Max position % of account", minval = 1, step = 5, group = G_SIZE, tooltip = "Caps the position value. Raise above 100 if you trade on margin.\nIntraday stops are often so tight that the full risk would need a position larger than the account. The cap then shrinks the position: the dashboard and the signal tooltip show the cash actually at risk and the note 'capped'.")
 
 string G_QUAL = "⑩  SIGNAL QUALITY"
-string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nMarket direction, time of day and the signal candle carry the most weight because they mattered most in testing.\nC shows every signal that passes the hard filters. With the default entry window and benchmark filter every signal already has the two heaviest factors, so grades start at B.")
+string minGrade   = input.string("B", "Minimum grade", options = ["C", "B", "A", "A+"], group = G_QUAL, tooltip = "Score → grade:  A+ ≥ 85 · A ≥ 70 · B ≥ 55 · C below 55.\nThe score counts how many conditions agree with the trade: trend, signal candle, today's direction, market, higher timeframes, volume, VWAP, ADX and RSI. Hover a signal label to see the checklist.\nIt measures confluence, it is not a forecast: in a five-year test on six large caps the grades did not separate winners from losers. Check 'Results by grade' on your own chart.\nC shows every signal that passes the hard filters.")
 int    cooldown   = input.int(3, "Cooldown after a signal (bars)", minval = 0, group = G_QUAL)
 float  maxExtAtr  = input.float(0, "Do not chase: max distance from the Pullback EMA in ATR (0 = off)", minval = 0, step = 0.5, group = G_QUAL, tooltip = "Skips signals when price is already stretched this far from the Pullback EMA.")
 bool   confirmClose = input.bool(true, "Confirm signals on bar close (non-repainting)", group = G_QUAL, tooltip = "On = a signal appears only once its bar has closed and never disappears.\nOff = signals can appear intrabar and vanish again before the close.")
@@ -154,6 +155,7 @@ bool   alertJson   = input.bool(false, "Send alert() messages as JSON (for webho
 //  HELPERS
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 f_px(float p) => str.tostring(p, format.mintick)
+f_tp3(float p) => na(p) ? "runner" : f_px(p)
 f_r(float r)  => (r >= 0 ? "+" : "") + str.tostring(r, "0.00") + "R"
 f_pc(float p) => (p >= 0 ? "+" : "") + str.tostring(p, "0.00") + "%"
 f_mark(bool ok) => ok ? "✔ " : "✖ "
@@ -166,7 +168,7 @@ f_tfName(string tf) =>
 float minScore = minGrade == "A+" ? 85 : minGrade == "A" ? 70 : minGrade == "B" ? 55 : 0
 float tp1R = tp1Rin
 float tp2R = math.max(tp2Rin, tp1R)
-float tp3R = math.max(tp3Rin, tp2R)
+float tp3R = tp3Rin > 0 ? math.max(tp3Rin, tp2R) : na   // na = runner: no final target
 float tp1Frac = tp1Pct / 100
 float tp2Frac = math.min(tp2Pct / 100, 1 - tp1Frac)
 float acctBase = sizeMode == "Initial capital (fixed)" ? strategy.initial_capital : strategy.equity
@@ -180,7 +182,7 @@ int   tfSec      = timeframe.in_seconds()
 bool  isEquity   = syminfo.type == "stock" or syminfo.type == "fund" or syminfo.type == "dr"
 bool  newDay     = timeframe.change("1D")
 int   minuteOfDay = hour(time, syminfo.timezone) * 60 + minute(time, syminfo.timezone)
-int   todIdx      = not isIntraday ? -1 : minuteOfDay < 690 ? 0 : minuteOfDay < 840 ? 1 : 2   // 0 morning · 1 midday · 2 afternoon
+int   todIdx      = not isIntraday ? -1 : minuteOfDay < 600 ? 0 : minuteOfDay < 690 ? 1 : minuteOfDay < 840 ? 2 : 3   // 0 first 30 min · 1 morning · 2 midday · 3 afternoon
 
 float emaFast = ta.ema(close, emaFastLen)
 float emaSlow = ta.ema(close, emaSlowLen)
@@ -220,7 +222,7 @@ int htf1Dir = htf1Valid ? f_dir(h1F, h1S, h1C) : 0
 int htf2Dir = htf2Valid ? f_dir(h2F, h2S, h2C) : 0
 
 // ── Market context ─────────────────────────────────────────────────────────────────────────────
-[mkF, mkS, mkRoc] = request.security(mktSym, timeframe.period, [ta.ema(close, emaFastLen), ta.ema(close, emaSlowLen), ta.roc(close, rsLen)], ignore_invalid_symbol = true)
+[mkF, mkS, mkRoc, mkO, mkC] = request.security(mktSym, timeframe.period, [ta.ema(close, emaFastLen), ta.ema(close, emaSlowLen), ta.roc(close, rsLen), open, close], ignore_invalid_symbol = true)
 int   mktDir = not useMktCtx or na(mkF) or na(mkS) ? 0 : mkF > mkS ? 1 : mkF < mkS ? -1 : 0
 float rs     = ta.roc(close, rsLen) - mkRoc
 
@@ -304,6 +306,8 @@ var float orh = na
 var float orl = na
 var bool  orDone   = false
 var int   rthStart = na
+var float dayOpen   = na
+var float mkDayOpen = na
 bool addPM = false
 bool addOR = false
 if isIntraday
@@ -318,12 +322,16 @@ if isIntraday
         orl := na
         orDone := false
         rthStart := na
+        dayOpen := na
+        mkDayOpen := na
     if session.ispremarket
         pmh := na(pmh) ? high : math.max(pmh, high)
         pml := na(pml) ? low : math.min(pml, low)
     if session.ismarket
         if na(rthStart)
             rthStart := time
+            dayOpen := open
+            mkDayOpen := mkO
             addPM := true
         dHi := na(dHi) ? high : math.max(dHi, high)
         dLo := na(dLo) ? low : math.min(dLo, low)
@@ -334,6 +342,13 @@ if isIntraday
         if not orDone and not inOR
             orDone := true
             addOR := true
+
+// ── Today's direction (intraday): the move from the regular-session open ────────────────────────
+float dAtr     = request.security(syminfo.tickerid, isIntraday ? "1D" : timeframe.period, ta.atr(14)[1], lookahead = barmerge.lookahead_on)
+float dayMove  = isIntraday and not na(dayOpen) ? close - dayOpen : na
+int   dayDir   = na(dayMove) ? 0 : dayMove > 0 ? 1 : dayMove < 0 ? -1 : 0
+bool  dayTrend = not na(dayMove) and not na(dAtr) and math.abs(dayMove) >= 0.25 * dAtr   // a real move: a quarter of a daily ATR
+int   mkDayDir = not useMktCtx or na(mkC) or na(mkDayOpen) ? 0 : mkC > mkDayOpen ? 1 : mkC < mkDayOpen ? -1 : 0
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  LIQUIDITY LEVELS  (sweep / break engine)
@@ -601,65 +616,71 @@ if not na(tpl)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  CONFLUENCE SCORE  (0-100, re-weighted when a factor is unavailable)
-//  Weights follow the evidence from a year of 5-minute data on large caps: market direction and
-//  time of day separated good trades from bad ones, the classic confirmations barely did.
+//  A checklist, not a forecast. Over five years of 5-minute data on six large caps the grade did
+//  not separate winners from losers, so the weights are spread evenly, with a little more on the
+//  factors that pointed the same way on most stocks (signal candle, today's direction).
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
-bool sessScored = isEquity and todIdx >= 0
 f_score(int dir) =>
     float e = 0.0
     float a = 0.0
     bool up  = dir == 1
     bool tOK = up ? trendUp : trendDn
-    // market · 25
-    if mktDir != 0
-        a += 25
-        e += mktDir == dir ? 22 : 0
-        e += not na(rs) and (up ? rs > 0 : rs < 0) ? 3 : 0
-    // time of day · 25  (intraday stocks)
-    if sessScored
-        a += 25
-        e += todIdx == 0 ? 25 : todIdx == 2 ? 8 : 0
-    // signal candle · 12
-    a += 12
-    e += (up ? strongBull : strongBear) ? 12 : 0
-    // trend structure · 15
+    // trend structure · 20
+    a += 20
+    e += tOK ? 12 : 0
+    e += (up ? fastRising : fastFalling) ? 4 : 0
+    e += tOK and emaSpread >= atr * 0.5 ? 4 : 0
+    // signal candle · 15
     a += 15
-    e += tOK ? 10 : 0
-    e += (up ? fastRising : fastFalling) ? 3 : 0
-    e += tOK and emaSpread >= atr * 0.5 ? 2 : 0
-    // higher timeframes · 5 + 3
+    e += (up ? strongBull : strongBear) ? 15 : 0
+    // today's direction · 15  (intraday)
+    if dayDir != 0
+        a += 15
+        e += dayDir == dir ? 8 : 0
+        e += dayDir == dir and dayTrend ? 7 : 0
+    // market · 8 + 7
+    if mkDayDir != 0
+        a += 8
+        e += mkDayDir == dir ? 8 : 0
+    if mktDir != 0
+        a += 7
+        e += mktDir == dir ? 4 : 0
+        e += not na(rs) and (up ? rs > 0 : rs < 0) ? 3 : 0
+    // higher timeframes · 6 + 4
     if htf1Dir != 0
-        a += 5
-        e += htf1Dir == dir ? 5 : 0
+        a += 6
+        e += htf1Dir == dir ? 6 : 0
     if htf2Dir != 0
-        a += 3
-        e += htf2Dir == dir ? 3 : 0
-    // volume · 5
+        a += 4
+        e += htf2Dir == dir ? 4 : 0
+    // volume · 8
     if hasVol and not na(rvol)
-        a += 5
-        e += rvol >= volMult * 2 ? 5 : rvol >= volMult ? 4 : rvol >= 1 ? 2 : 0
-    // vwap · 3
+        a += 8
+        e += rvol >= volMult * 2 ? 8 : rvol >= volMult ? 6 : rvol >= 1 ? 3 : 0
+    // vwap · 6
     if vwapOK
-        a += 3
-        e += (up ? close > vwapV : close < vwapV) ? 3 : 0
-    // trend strength · 4
-    a += 4
-    e += adx >= adxMin ? 2 : 0
-    e += (up ? diP > diM : diM > diP) ? 2 : 0
-    // momentum · 3
-    a += 3
-    e += (up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) ? 3 : 0
+        a += 6
+        e += (up ? close > vwapV : close < vwapV) ? 6 : 0
+    // trend strength · 6
+    a += 6
+    e += adx >= adxMin ? 3 : 0
+    e += (up ? diP > diM : diM > diP) ? 3 : 0
+    // momentum · 5
+    a += 5
+    e += (up ? rsi > 50 and rsi < 75 : rsi < 50 and rsi > 25) ? 5 : 0
     a > 0 ? 100 * e / a : 0.0
 
 f_checklist(int dir) =>
     bool   up = dir == 1
     string s  = ""
-    if mktDir != 0
-        s := s + f_mark(mktDir == dir) + "Market: " + (mktDir == 1 ? "bullish" : "bearish") + (na(rs) ? "" : ", relative strength " + f_pc(rs)) + "\n"
-    if sessScored
-        s := s + f_mark(todIdx == 0) + "Time of day: " + (todIdx == 0 ? "morning" : todIdx == 1 ? "midday" : "afternoon") + "\n"
-    s := s + f_mark(up ? strongBull : strongBear) + "Candle closes " + (up ? "near its high" : "near its low") + "\n"
     s := s + f_mark(up ? trendUp : trendDn) + "Trend: EMA " + str.tostring(emaFastLen) + (trendUp ? " above " : " below ") + "EMA " + str.tostring(emaSlowLen) + ((up ? fastRising : fastFalling) ? ", sloping with the trade" : "") + "\n"
+    s := s + f_mark(up ? strongBull : strongBear) + "Candle closes " + (up ? "near its high" : "near its low") + "\n"
+    if dayDir != 0
+        s := s + f_mark(dayDir == dir) + "Today: " + f_pc(100 * dayMove / dayOpen) + " from the open" + (dayTrend ? " (strong move)" : "") + "\n"
+    if mkDayDir != 0
+        s := s + f_mark(mkDayDir == dir) + "Benchmark today: " + (mkDayDir == 1 ? "up" : "down") + " from its open\n"
+    if mktDir != 0
+        s := s + f_mark(mktDir == dir) + "Benchmark trend: " + (mktDir == 1 ? "bullish" : "bearish") + (na(rs) ? "" : ", relative strength " + f_pc(rs)) + "\n"
     if htf1Valid
         s := s + f_mark(htf1Dir == dir) + "HTF " + f_tfName(htf1) + ": " + (htf1Dir == 1 ? "bullish" : htf1Dir == -1 ? "bearish" : "n/a") + "\n"
     if htf2Valid
@@ -676,7 +697,7 @@ float baseL = f_score(1)
 float baseS = f_score(-1)
 
 // Snapshot of every factor at entry: [agrees with the trade, data available]. Feeds the edge report.
-int F_COUNT = 12
+int F_COUNT = 15
 f_factors(int dir) =>
     bool up = dir == 1
     array<bool> on   = array.new<bool>(F_COUNT, false)
@@ -700,6 +721,12 @@ f_factors(int dir) =>
     on.set(9, up ? strongBull : strongBear)
     on.set(10, up ? fastRising : fastFalling)
     on.set(11, math.abs(close - emaPb) <= (maxExtAtr > 0 ? maxExtAtr : 1.5) * atr)
+    on.set(12, dayDir == dir)
+    have.set(12, dayDir != 0)
+    on.set(13, dayDir == dir and dayTrend)
+    have.set(13, dayDir != 0)
+    on.set(14, mkDayDir == dir)
+    have.set(14, mkDayDir != 0)
     [on, have]
 f_setupIdx(bool sw, bool bk, bool tl, bool vw) => sw ? 0 : bk ? 1 : tl ? 2 : vw ? 3 : 4
 
@@ -791,6 +818,7 @@ type Trade
     float  realR   = 0.0
     string exitWhy = ""
     float  exitPx  = na
+    float  peak    = na
     int    setupIdx = 4
     int    todIdx   = -1
     array<bool> fOn
@@ -826,7 +854,7 @@ type Stats
 
 var Trade        cur   = na
 var array<Trade> hist  = array.new<Trade>()
-var Stats        stats = Stats.new(gN = array.new<int>(4, 0), gW = array.new<int>(4, 0), gR = array.new<float>(4, 0.0), fN = array.new<int>(F_COUNT * 2, 0), fR = array.new<float>(F_COUNT * 2, 0.0), sN = array.new<int>(5, 0), sR = array.new<float>(5, 0.0), tN = array.new<int>(3, 0), tR = array.new<float>(3, 0.0))
+var Stats        stats = Stats.new(gN = array.new<int>(4, 0), gW = array.new<int>(4, 0), gR = array.new<float>(4, 0.0), fN = array.new<int>(F_COUNT * 2, 0), fR = array.new<float>(F_COUNT * 2, 0.0), sN = array.new<int>(5, 0), sR = array.new<float>(5, 0.0), tN = array.new<int>(4, 0), tR = array.new<float>(4, 0.0))
 
 method book(Trade t, float frac, float px) =>
     float f = math.min(frac, t.remain)
@@ -894,10 +922,11 @@ f_open(int d, float sc, string su, int si) =>
     float st = f_stop(d)
     float rk = math.abs(close - st)
     [fo, fh] = f_factors(d)
-    Trade t = Trade.new(dir = d, bar0 = bar_index, entry = close, fill = close + d * slipTicks * syminfo.mintick, stop0 = st, stop = st, risk = rk, tp1 = math.round_to_mintick(close + d * rk * tp1R), tp2 = math.round_to_mintick(close + d * rk * tp2R), tp3 = math.round_to_mintick(close + d * rk * tp3R), qty = f_qty(rk), score = sc, grade = f_grade(sc), setup = su, setupIdx = si, todIdx = todIdx, fOn = fo, fHave = fh)
+    Trade t = Trade.new(dir = d, bar0 = bar_index, entry = close, fill = close + d * slipTicks * syminfo.mintick, stop0 = st, stop = st, risk = rk, tp1 = math.round_to_mintick(close + d * rk * tp1R), tp2 = math.round_to_mintick(close + d * rk * tp2R), tp3 = math.round_to_mintick(close + d * rk * tp3R), qty = f_qty(rk), score = sc, grade = f_grade(sc), setup = su, setupIdx = si, todIdx = todIdx, fOn = fo, fHave = fh, peak = close)
     if showTrades
         int x2 = bar_index + projBars
-        t.bxP := box.new(bar_index, math.max(t.entry, t.tp3), x2, math.min(t.entry, t.tp3), border_color = color.new(bullCol, 55), bgcolor = color.new(bullCol, 86))
+        float far = nz(t.tp3, t.tp2)
+        t.bxP := box.new(bar_index, math.max(t.entry, far), x2, math.min(t.entry, far), border_color = color.new(bullCol, 55), bgcolor = color.new(bullCol, 86))
         t.bxR := box.new(bar_index, math.max(t.entry, t.stop0), x2, math.min(t.entry, t.stop0), border_color = color.new(bearCol, 55), bgcolor = color.new(bearCol, 86))
         t.ln1 := line.new(bar_index, t.tp1, x2, t.tp1, color = color.new(bullCol, 30), style = line.style_dotted)
         t.ln2 := line.new(bar_index, t.tp2, x2, t.tp2, color = color.new(bullCol, 30), style = line.style_dotted)
@@ -905,7 +934,8 @@ f_open(int d, float sc, string su, int si) =>
         t.lbS := f_lbl(t.stop, "SL " + f_px(t.stop), color.new(bearCol, 10))
         t.lb1 := f_lbl(t.tp1, "TP1 " + f_px(t.tp1), color.new(bullCol, 35))
         t.lb2 := f_lbl(t.tp2, "TP2 " + f_px(t.tp2), color.new(bullCol, 35))
-        t.lb3 := f_lbl(t.tp3, "TP3 " + f_px(t.tp3), color.new(bullCol, 35))
+        if not na(t.tp3)
+            t.lb3 := f_lbl(t.tp3, "TP3 " + f_px(t.tp3), color.new(bullCol, 35))
     t
 
 method refresh(Trade t) =>
@@ -999,8 +1029,14 @@ if not na(cur) and bar_index > cur.bar0
     if evTp1 or evTp2 or evTp3
         tpEvClosed := 100 * (1 - cur.remain)
     // stop adjustments take effect from the next bar
+    cur.peak := d == 1 ? math.max(cur.peak, high) : math.min(cur.peak, low)
     if cur.remain > 0 and cur.hit1 and trailMode != "Fixed stop"
-        float ns  = trailMode == "Stepped trail (BE, then TP1)" and cur.hit2 ? cur.tp1 : cur.entry
+        float ns = cur.entry
+        if trailMode == "Stepped trail (BE, then TP1)" and cur.hit2
+            ns := cur.tp1
+        if trailMode == TRAIL_1R
+            float tr = math.round_to_mintick(cur.peak - d * cur.risk)
+            ns := d == 1 ? math.max(cur.entry, tr) : math.min(cur.entry, tr)
         float adj = d == 1 ? math.max(cur.stop, ns) : math.min(cur.stop, ns)
         if adj != cur.stop
             cur.stop := adj
@@ -1040,7 +1076,7 @@ if buySignal or sellSignal
     cur := f_open(d, buySignal ? scoreL : scoreS, sigSetup, buySignal ? f_setupIdx(swL, bkL, tlL, vwL) : f_setupIdx(swS, bkS, tlS, vwS))
     lastSigBar := bar_index
     dayTrades += 1
-    sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? "\nSize " + f_qtyTxt(cur.qty) + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + (f_capped(cur.risk) ? ", capped by the max position size" : "") + ")" : "") + "\n\n" + f_checklist(d)
+    sigTip := (buySignal ? "BUY" : "SELL") + " · grade " + cur.grade + " · score " + str.tostring(cur.score, "0") + "/100\nSetup: " + sigSetup + "\n\nEntry " + f_px(cur.entry) + "\nStop " + f_px(cur.stop) + "  (" + f_pc(-100 * cur.risk / cur.entry) + ")\nTP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_tp3(cur.tp3) + (cur.qty > 0 ? "\nSize " + f_qtyTxt(cur.qty) + unitTxt + " (risk " + str.tostring(cur.qty * cur.risk * syminfo.pointvalue, "#,##0") + " " + syminfo.currency + (f_capped(cur.risk) ? ", capped by the max position size" : "") + ")" : "") + "\n\n" + f_checklist(d)
     if showSignals
         color gc = color.new(buySignal ? bullCol : bearCol, cur.grade == "A+" ? 0 : cur.grade == "A" ? 15 : cur.grade == "B" ? 35 : 55)
         label.new(bar_index, na, (buySignal ? "BUY " : "SELL ") + cur.grade, yloc = buySignal ? yloc.belowbar : yloc.abovebar, style = buySignal ? label.style_label_up : label.style_label_down, color = gc, textcolor = color.white, size = size.small, tooltip = sigTip)
@@ -1144,7 +1180,7 @@ color  dTxt  = dDark ? #d1d4dc : #131722
 color  dDim  = dDark ? #868993 : #5d606b
 color  dHead = dDark ? color.new(#d1d4dc, 86) : color.new(#131722, 90)
 string dSize = dashSize == "Tiny" ? size.tiny : dashSize == "Small" ? size.small : dashSize == "Normal" ? size.normal : size.large
-var table dash = table.new(f_pos(dashPos), 2, 30, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
+var table dash = table.new(f_pos(dashPos), 2, 34, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
 
 f_row(int r, string k, string v, color vc) =>
     table.cell(dash, 0, r, k, text_color = dDim, text_halign = text.align_left, text_size = dSize)
@@ -1169,8 +1205,11 @@ if (barstate.islast or barstate.islastconfirmedhistory) and showDash
     if htf2Valid
         f_row(r, "HTF " + f_tfName(htf2), f_dirTxt(htf2Dir), f_dirCol(htf2Dir))
         r += 1
+    if dayDir != 0
+        f_row(r, "DAY MOVE", f_pc(100 * dayMove / dayOpen) + " from open" + (dayTrend ? " · STRONG" : ""), f_dirCol(dayDir))
+        r += 1
     if useMktCtx
-        f_row(r, "MARKET", f_dirTxt(mktDir), f_dirCol(mktDir))
+        f_row(r, "MARKET", f_dirTxt(mktDir) + (mkDayDir == 1 ? " · day ▲" : mkDayDir == -1 ? " · day ▼" : ""), f_dirCol(mktDir))
         r += 1
         f_row(r, "REL. STRENGTH", na(rs) ? "—" : f_pc(rs), na(rs) ? neutCol : rs > 0 ? bullCol : bearCol)
         r += 1
@@ -1209,6 +1248,10 @@ if (barstate.islast or barstate.islastconfirmedhistory) and showDash
     float nQty  = f_qty(nRisk)
     f_row(r, "NEXT SIZE", f_qtyTxt(nQty) + unitTxt + " · risk " + str.tostring(nQty * nRisk * syminfo.pointvalue, "#,##0") + (f_capped(nRisk) ? " · capped" : ""), dTxt)
     r += 1
+    if slipTicks > 0 and nRisk > 0
+        float tickR = slipTicks * syminfo.mintick / nRisk
+        f_row(r, "SLIPPAGE", str.tostring(slipTicks) + (slipTicks == 1 ? " tick = " : " ticks = ") + str.tostring(tickR, "0.000") + "R per fill", tickR >= 0.05 ? #ffb74d : dTxt)
+        r += 1
     if isIntraday and (maxTradesDay > 0 or maxDayLossR > 0)
         f_row(r, "TODAY", str.tostring(dayTrades) + " trades · " + f_r(dayR), dayOK ? dTxt : bearCol)
         r += 1
@@ -1236,7 +1279,7 @@ if (barstate.islast or barstate.islastconfirmedhistory) and showDash
                         r += 1
 
 // ── edge report ────────────────────────────────────────────────────────────────────────────────
-var table edge = table.new(f_pos(edgePos), 3, 26, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
+var table edge = table.new(f_pos(edgePos), 3, 32, bgcolor = dDark ? color.new(#131722, 8) : color.new(#ffffff, 8), frame_color = color.new(dTxt, 70), frame_width = 1, border_color = color.new(dTxt, 92), border_width = 1)
 
 f_edgeCell(int c, int r, float sumR, int n) =>
     float avg = n > 0 ? sumR / n : na
@@ -1251,9 +1294,9 @@ f_edgeName(int r, string txt) =>
     table.cell(edge, 0, r, txt, text_color = dDim, text_halign = text.align_left, text_size = dSize)
 
 if (barstate.islast or barstate.islastconfirmedhistory) and showEdge
-    array<string> fNames = array.from("HTF " + f_tfName(htf1) + " trend agrees", "HTF " + f_tfName(htf2) + " trend agrees", "High bar volume", "Stock in play today", "Right side of VWAP", "Market agrees", "Relative strength agrees", "Strong trend (ADX)", "RSI in trend zone", "Strong signal candle", "Fast EMA slope agrees", "Not stretched from EMA")
+    array<string> fNames = array.from("HTF " + f_tfName(htf1) + " trend agrees", "HTF " + f_tfName(htf2) + " trend agrees", "High bar volume", "Stock in play today", "Right side of VWAP", "Market agrees", "Relative strength agrees", "Strong trend (ADX)", "RSI in trend zone", "Strong signal candle", "Fast EMA slope agrees", "Not stretched from EMA", "With today's move from the open", "Strong day move (0.25 daily ATR)", "Benchmark's day agrees")
     array<string> sNames = array.from("Liquidity sweep", "Level breakout", "Trendline break", "VWAP reclaim", "Trend pullback")
-    array<string> tNames = array.from("Morning (to 11:30)", "Midday (11:30-14:00)", "Afternoon (from 14:00)")
+    array<string> tNames = array.from("First 30 min (to 10:00)", "Morning (10:00-11:30)", "Midday (11:30-14:00)", "Afternoon (from 14:00)")
     int r = 0
     f_edgeHead(r, "EDGE REPORT · avg R (trades)", "✔ WITH", "✖ AGAINST")
     r += 1
@@ -1274,7 +1317,7 @@ if (barstate.islast or barstate.islastconfirmedhistory) and showEdge
     if isIntraday
         f_edgeHead(r, "BY TIME OF DAY", "AVG R", "NET R")
         r += 1
-        for i = 0 to 2
+        for i = 0 to 3
             if stats.tN.get(i) > 0
                 f_edgeName(r, tNames.get(i))
                 f_edgeCell(1, r, stats.tR.get(i), stats.tN.get(i))
@@ -1290,7 +1333,7 @@ if (barstate.islast or barstate.islastconfirmedhistory) and showEdge
 // Order on one bar: target fills, stop move, trade closed, new signal. A reversal therefore reads close → entry.
 f_jHead(string action) => '{"script":"SCS","ticker":"' + syminfo.ticker + '","timeframe":"' + timeframe.period + '","action":"' + action + '"'
 f_json(string action, Trade t) =>
-    f_jHead(action) + ',"grade":"' + t.grade + '","score":' + str.tostring(t.score, "0") + ',"setup":"' + t.setup + '","entry":' + f_px(t.entry) + ',"stop":' + f_px(t.stop) + ',"tp1":' + f_px(t.tp1) + ',"tp2":' + f_px(t.tp2) + ',"tp3":' + f_px(t.tp3) + ',"qty":' + f_qtyTxt(t.qty) + '}'
+    f_jHead(action) + ',"grade":"' + t.grade + '","score":' + str.tostring(t.score, "0") + ',"setup":"' + t.setup + '","entry":' + f_px(t.entry) + ',"stop":' + f_px(t.stop) + ',"tp1":' + f_px(t.tp1) + ',"tp2":' + f_px(t.tp2) + ',"tp3":' + (na(t.tp3) ? "null" : f_px(t.tp3)) + ',"qty":' + f_qtyTxt(t.qty) + '}'
 string alertWhere = syminfo.ticker + " (" + f_tfName(timeframe.period) + ")"
 
 if evTp1 or evTp2 or evTp3
@@ -1302,7 +1345,7 @@ if evClosed
     alert(alertJson ? f_jHead("close") + ',"reason":"' + closedWhy + '","price":' + f_px(closedPx) + ',"result_r":' + str.tostring(closedR, "0.00") + '}' : "SCS " + alertWhere + " " + closedMsg, alert.freq_once_per_bar)
 if buySignal or sellSignal
     string act = buySignal ? "buy" : "sell"
-    string msg = alertJson ? f_json(act, cur) : "SCS " + str.upper(act) + " " + alertWhere + " · grade " + cur.grade + " (" + str.tostring(cur.score, "0") + ") · " + cur.setup + "\nEntry " + f_px(cur.entry) + " · SL " + f_px(cur.stop) + " · TP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_px(cur.tp3) + (cur.qty > 0 ? " · size " + f_qtyTxt(cur.qty) + unitTxt : "")
+    string msg = alertJson ? f_json(act, cur) : "SCS " + str.upper(act) + " " + alertWhere + " · grade " + cur.grade + " (" + str.tostring(cur.score, "0") + ") · " + cur.setup + "\nEntry " + f_px(cur.entry) + " · SL " + f_px(cur.stop) + " · TP1 " + f_px(cur.tp1) + " · TP2 " + f_px(cur.tp2) + " · TP3 " + f_tp3(cur.tp3) + (cur.qty > 0 ? " · size " + f_qtyTxt(cur.qty) + unitTxt : "")
     alert(msg, confirmClose ? alert.freq_once_per_bar_close : alert.freq_once_per_bar)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
