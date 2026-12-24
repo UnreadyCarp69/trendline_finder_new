@@ -44,7 +44,7 @@ string rvolMode   = input.string("Time-of-day (auto)", "Relative volume method",
 int    volLen     = input.int(20, "Lookback / high-volume multiple", minval = 3, maxval = 60, group = G_VOL, inline = "v")
 float  volMult    = input.float(1.2, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "v", tooltip = "Lookback = sessions (time-of-day) or bars (simple average) used as the volume baseline.\nMultiple = how many times the baseline counts as high volume (1.2 = 20% above normal).")
 bool   useInPlay  = input.bool(false, "Hard filter: stock must be in play today (day volume ≥ ×)", group = G_VOL, inline = "ip")
-float  inPlayMin  = input.float(1.0, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "ip", tooltip = "Intraday charts only. Requires today's cumulative volume to be at least this multiple of normal for the time of day. Stocks trading on unusual volume tend to trend more cleanly.")
+float  inPlayMin  = input.float(1.0, "", minval = 0.1, step = 0.1, group = G_VOL, inline = "ip", tooltip = "Intraday charts only. Requires today's cumulative volume to be at least this multiple of normal for the time of day. Off by default: it did not improve results on large caps in testing. Check it on your own symbols with the edge report.")
 
 string G_LVL = "④  VWAP & KEY LEVELS"
 string vwapAnchor = input.string("Auto", "VWAP anchor", options = ["Auto", "Session", "Week", "Month", "Quarter", "Year"], group = G_LVL, tooltip = "Auto = Session on intraday charts, Quarter on daily charts, Year on weekly charts.")
